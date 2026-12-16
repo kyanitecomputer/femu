@@ -41,6 +41,10 @@ impl Device for Scu {
             return u64::from(u32::from(self.unlocked));
         }
         if off == 0x78 {
+            // A disabled generator (SCU74 bit 0) outputs nothing.
+            if self.regs[0x74 / 4] & 1 != 0 {
+                return 0;
+            }
             // Hardware RNG data register
             self.rng = self.rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             return u64::from(self.rng);
@@ -104,6 +108,7 @@ impl Device for Scu {
         self.set_raw(0x24, 0x9300_0400); // h_pll (792 MHz)
         self.set_raw(0x3c, 0x0000_0001); // power-on reset flag
         self.set_raw(0x70, 0xf100_d28a); // MJ11 HWSTRAP
+        self.set_raw(0x74, 0x0000_000e); // RNG enabled, mode 7
         self.set_raw(0x7c, 0x0403_0303); // AST2500 A2 silicon rev
     }
 }
