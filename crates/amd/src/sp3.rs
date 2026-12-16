@@ -175,22 +175,25 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
         0x1 => [
             sig,
             (apic_id << 24) | ((per_socket & 0xff) << 16) | 0x0000_0800,
-            // Advertise x2APIC (bit 21); clear unemulated AVX/OSXSAVE/AES-NI/SSE4.2.
-            0x64c8_320b | (1 << 21),
+            // Advertise x2APIC (bit 21). AVX is hidden, and with it FMA and
+            // F16C, which need the YMM state. AES-NI and SSE4.2 are clear too.
+            0x44c8_220b | (1 << 21),
             0x178b_fbff,
         ],
         0x5 => [0x0000_0040, 0x0000_0040, 0x0000_0003, 0x0000_0011],
         0x6 => [0x0000_0004, 0, 0, 0],
-        0x7 if subleaf == 0 => [0, 0x2194_91a9, 0x0040_0004, 0], // ADX (bit 19) clear
+        // ADX (bit 19) clear; AVX2 (bit 5) clear because AVX is hidden.
+        0x7 if subleaf == 0 => [0, 0x2194_9189, 0x0040_0004, 0],
         0xb => match subleaf {
             0 => [0, 1, 0x0100, apic_id],
             1 => [pkg_shift, per_socket, 0x0201, apic_id],
             _ => [0, 0, subleaf & 0xff, apic_id],
         },
+        // XSAVE components x87 and SSE only: leaf 1 hides AVX, so there is no
+        // YMM component and the area ends at 0x240 (legacy + header).
         0xd => match subleaf {
-            0 => [0x0000_0007, 0x0000_0340, 0x0000_0340, 0],
-            1 => [0x0000_0001, 0x0000_0340, 0, 0],
-            2 => [0x0000_0100, 0x0000_0240, 0, 0],
+            0 => [0x0000_0003, 0x0000_0240, 0x0000_0240, 0],
+            1 => [0x0000_0001, 0x0000_0240, 0, 0],
             _ => [0; 4],
         },
         0x8000_0000 => [0x8000_0021, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
@@ -1924,18 +1927,26 @@ impl Chipset for Sp3 {
     }
 
     fn interrupt_pending(&mut self) -> bool {
-        self.pic.pending() || self.ioapic.pending() || self.fabric.interrupt_pending(&mut self.ram)
+        let (fabric, ram) = (&self.fabric, &mut self.ram);
+        let fch = self
+            .ioapic
+            .highest_pending_vector_with(|rte| fabric.resolve_fch_ioapic_vector(ram, rte))
+            .is_some();
+        self.pic.pending() || fch || self.fabric.interrupt_pending(&mut self.ram)
     }
 
     fn acknowledge_interrupt(&mut self) -> u8 {
+        let (fabric, ram) = (&self.fabric, &mut self.ram);
         self.ioapic
-            .acknowledge()
+            .acknowledge_with(|rte| fabric.resolve_fch_ioapic_vector(ram, rte))
             .or_else(|| self.fabric.acknowledge_interrupt(&mut self.ram))
             .unwrap_or_else(|| self.pic.acknowledge())
     }
 
     fn eoi(&mut self, vector: u8) {
-        self.ioapic.eoi(vector);
+        let (fabric, ram) = (&self.fabric, &mut self.ram);
+        self.ioapic
+            .eoi_with(vector, |rte| fabric.resolve_fch_ioapic_vector(ram, rte));
         self.fabric.eoi(vector, &mut self.ram);
     }
 

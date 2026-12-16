@@ -566,6 +566,24 @@ pub struct RootBridgeSlot<S: SmnNode> {
     pub ioapic_dev_id: u16,
 }
 
+/// Resolves a redirection entry of the IOAPIC with requester ID `dev_id`
+/// through the root bridge's IOMMU, or passes the raw vector when it has none.
+fn resolve_ioapic_vector<S: SmnNode>(
+    iommu: Option<&IommuSlot<S>>,
+    ram: &mut Ram,
+    dev_id: u16,
+    rte: u64,
+) -> Option<u8> {
+    match iommu {
+        Some(slot) => slot.iommu.resolve_ioapic_vector(ram, dev_id, rte),
+        None => Some((rte & 0xff) as u8),
+    }
+}
+
+/// Source requester ID of the FCH IOAPIC (`00:14.0`). The IOMMU indexes its
+/// device table with it to find the interrupt remapping table.
+pub const FCH_IOAPIC_DEV_ID: u16 = 0x00a0;
+
 /// PCI function view borrowing one [`DfNode`] function (`0..8`) as a [`Device`].
 pub struct DfFuncView<'a, D: DfNode> {
     df: &'a mut D,
@@ -911,14 +929,23 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         }
     }
 
+    /// Resolves a redirection entry of the FCH IOAPIC through the IOMMU of
+    /// the IOHC the FCH hangs off, registered at bus 0. Under interrupt
+    /// remapping the entry's vector field holds an IRTE index, not a vector.
+    pub fn resolve_fch_ioapic_vector(&self, ram: &mut Ram, rte: u64) -> Option<u8> {
+        let iommu = self
+            .rbs
+            .get(&PciSegBus::new(0, 0))
+            .and_then(|slot| slot.iommu.as_ref());
+        resolve_ioapic_vector(iommu, ram, FCH_IOAPIC_DEV_ID, rte)
+    }
+
     /// Returns true if any NBIO IOAPIC across any socket/die has a pending interrupt.
     pub fn interrupt_pending(&self, ram: &mut Ram) -> bool {
         self.rbs.values().any(|slot| {
-            let dev_id = slot.ioapic_dev_id;
             slot.ioapic
-                .highest_pending_vector_with(|rte| match slot.iommu.as_ref() {
-                    Some(iommu) => iommu.iommu.resolve_ioapic_vector(ram, dev_id, rte),
-                    None => Some((rte & 0xff) as u8),
+                .highest_pending_vector_with(|rte| {
+                    resolve_ioapic_vector(slot.iommu.as_ref(), ram, slot.ioapic_dev_id, rte)
                 })
                 .is_some()
         })
@@ -930,10 +957,10 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         for slot in self.rbs.values_mut() {
             let dev_id = slot.ioapic_dev_id;
             let iommu = slot.iommu.as_ref();
-            if let Some(v) = slot.ioapic.acknowledge_with(|rte| match iommu {
-                Some(iommu) => iommu.iommu.resolve_ioapic_vector(ram, dev_id, rte),
-                None => Some((rte & 0xff) as u8),
-            }) {
+            if let Some(v) = slot
+                .ioapic
+                .acknowledge_with(|rte| resolve_ioapic_vector(iommu, ram, dev_id, rte))
+            {
                 return Some(v);
             }
         }
@@ -946,10 +973,8 @@ impl<S: SmnNode, D: DfNode> ServerFabric<S, D> {
         for slot in self.rbs.values_mut() {
             let dev_id = slot.ioapic_dev_id;
             let iommu = slot.iommu.as_ref();
-            slot.ioapic.eoi_with(vector, |rte| match iommu {
-                Some(iommu) => iommu.iommu.resolve_ioapic_vector(ram, dev_id, rte),
-                None => Some((rte & 0xff) as u8),
-            });
+            slot.ioapic
+                .eoi_with(vector, |rte| resolve_ioapic_vector(iommu, ram, dev_id, rte));
         }
     }
 

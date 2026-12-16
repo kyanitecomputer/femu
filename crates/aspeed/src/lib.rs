@@ -107,6 +107,8 @@ pub struct Ast2500 {
     spi1_win: FmcFlashWindow,
     pub ahbc: Ahbc,
     pub vic: Vic,
+    /// Raw VIC status sampled since the last tick or MMIO access.
+    irq_raw: Option<u64>,
     pub sdmc: Sdmc,
     pub scu: Scu,
     pub sram: Ram,
@@ -129,6 +131,16 @@ pub struct Ast2500 {
 }
 
 impl Ast2500 {
+    /// Lines only change on a tick or an MMIO access, so sample them once in between.
+    fn sampled_irqs(&mut self) -> u64 {
+        if let Some(raw) = self.irq_raw {
+            return raw;
+        }
+        let raw = self.vic.raw_status();
+        self.irq_raw = Some(raw);
+        raw
+    }
+
     /// Creates an AST2500 configured for Gigabyte MJ11-EC1.
     ///
     /// `bmc_flash` is the 64 MiB BMC SPI flash (`mtd0`); `host_flash` is optional host SPI flash.
@@ -188,6 +200,7 @@ impl Ast2500 {
             spi1_win,
             ahbc: Ahbc::default(),
             vic,
+            irq_raw: None,
             sdmc: Sdmc::default(),
             scu: Scu::mj11(),
             sram: Ram::new(SRAM_SIZE),
@@ -223,6 +236,7 @@ impl Soc for Ast2500 {
     }
 
     fn memory(&mut self, addr: u32, _access: MemAccess) -> Option<Hit<'_>> {
+        self.irq_raw = None;
         // 512 MiB SDRAM at 0x8000_0000..0xa000_0000 (quiet)
         if addr >= SDRAM_BASE && (addr - SDRAM_BASE) < SDRAM_SIZE as u32 {
             return Some(Hit::new(&mut self.sdram, u64::from(addr - SDRAM_BASE), "sdram").quiet());
@@ -390,6 +404,7 @@ impl Soc for Ast2500 {
     }
 
     fn tick(&mut self) {
+        self.irq_raw = None;
         self.timers.tick();
         self.wdt.tick();
         self.i2c.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
@@ -400,11 +415,13 @@ impl Soc for Ast2500 {
     }
 
     fn irq_pending(&mut self) -> bool {
-        self.vic.irq_pending()
+        let raw = self.sampled_irqs();
+        (raw & self.vic.enable & !self.vic.select) != 0
     }
 
     fn fiq_pending(&mut self) -> bool {
-        self.vic.fiq_pending()
+        let raw = self.sampled_irqs();
+        (raw & self.vic.enable & self.vic.select) != 0
     }
 
     fn take_reset(&mut self) -> bool {
@@ -416,6 +433,7 @@ impl Soc for Ast2500 {
         self.spi1_ctrl.reset();
         self.ahbc.reset();
         self.vic.reset();
+        self.irq_raw = None;
         self.sdmc.reset();
         self.scu.reset();
         self.gpio.reset();

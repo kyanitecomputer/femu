@@ -31,7 +31,7 @@ use crate::fabric::{
 };
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, EspiSlaveCfg, FchEspiMmio, FchPmioPort,
-    FchSmiStatusMmio, FchUarts, PciIntr, PostPort, SwSmiState,
+    FchSmiStatusMmio, FchUarts, PciIntr, PostPort, SerialIrq, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
@@ -199,11 +199,7 @@ fn cpuid(leaf: u32, subleaf: u32, topology: CpuTopology) -> [u32; 4] {
         0x8000_0008 => {
             // ECX[7:0] = NC (logical cores per package - 1), ECX[15:12] = ApicIdSize.
             let nc = per_socket.saturating_sub(1) & 0xff;
-            let apic_id_size = if per_socket <= 1 && topology.sockets <= 1 {
-                0
-            } else {
-                pkg_shift.min(0xf)
-            };
+            let apic_id_size = pkg_shift.min(0xf);
             regs[2] = (regs[2] & !0x0000_f0ff) | (apic_id_size << 12) | nc;
         }
         0x8000_001e => {
@@ -309,6 +305,36 @@ pub const GENOA_SIGNATURE: u32 = 0x00a1_0f11;
 /// AMD EPYC 9005 (Turin, SP5, Family 1Ah Model 02h) CPUID signature.
 pub const TURIN_SIGNATURE: u32 = 0x00b0_0f21;
 
+/// x2APIC ID layout of the modeled SP5/SP6 parts: no SMT, every core in
+/// one complex on CCD 0. The core field is at least four bits wide, four
+/// bits of complex and CCD number sit above it, and the socket field
+/// above those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EpycApicLayout {
+    ccx_shift: u32,
+}
+
+impl EpycApicLayout {
+    const CCD_BITS: u32 = 4;
+
+    fn new(per_socket: u32) -> Self {
+        Self {
+            ccx_shift: per_socket.next_power_of_two().trailing_zeros().max(4),
+        }
+    }
+
+    /// Shift of the complex and of the CCD field (one complex per CCD).
+    const fn ccx_shift(self) -> u32 {
+        self.ccx_shift
+    }
+
+    /// Shift of the socket field, above the CCD field. Firmware that
+    /// validates the layout rejects a socket field at the CCD's position.
+    const fn socket_shift(self) -> u32 {
+        self.ccx_shift + Self::CCD_BITS
+    }
+}
+
 fn cpuid_epyc(
     leaf: u32,
     subleaf: u32,
@@ -320,7 +346,6 @@ fn cpuid_epyc(
 ) -> [u32; 4] {
     let mut regs = cpuid(leaf, subleaf, topology);
     let per_socket = topology.cores_per_socket();
-    let pkg_shift = topology.package_shift();
     let apic_id = topology.apic_id;
     let local_core = topology.local_apic_id() & 0xff;
     match leaf {
@@ -353,8 +378,9 @@ fn cpuid_epyc(
         0x8000_0026 => {
             // Extended CPU Topology (Zen 5 / Turin):
             // subleaf 0: Core level, subleaf 1: Complex/CCX, subleaf 2: CCD, subleaf 3: Socket.
-            let ccx_shift = per_socket.next_power_of_two().trailing_zeros().max(4);
-            let socket_shift = pkg_shift.max(ccx_shift);
+            let layout = EpycApicLayout::new(per_socket);
+            let ccx_shift = layout.ccx_shift();
+            let socket_shift = layout.socket_shift();
             match subleaf {
                 0 => regs = [0, 1, 0x0100, apic_id],
                 1 => regs = [ccx_shift, per_socket, 0x0201, apic_id],
@@ -438,31 +464,25 @@ pub fn cpu_model_for_sockets(
     cores_per_socket: CoreCount,
 ) -> CpuModel {
     let per_socket = cores_per_socket.get();
-    let shift = (per_socket.next_power_of_two().trailing_zeros() as u8).max(4) + 4;
+    let shift = EpycApicLayout::new(per_socket as u32).socket_shift() as u8;
     let rbs_per_die = match soc {
         AmdSoc::Turin => 8,
         AmdSoc::Genoa | AmdSoc::Siena => 4,
         AmdSoc::Phoenix => 1,
     };
-    let topology = if sockets == SocketCount::Two {
-        SocketTopology {
-            sockets,
-            dies_per_socket: 1,
-            rbs_per_die,
-            buses_per_rb: 0x20,
-            cores_per_die: per_socket,
-            apic_socket_shift: shift,
-            apic_die_shift: 0,
-        }
-        .cpu_topologies()
-    } else {
-        Vec::new()
-    };
-    let total_cores = if topology.is_empty() {
-        per_socket
-    } else {
-        topology.len()
-    };
+    // One socket carries the same layout as two, so the package width in
+    // leaves 0xB and 8000_0008h matches the socket level of 8000_0026h.
+    let topology = SocketTopology {
+        sockets,
+        dies_per_socket: 1,
+        rbs_per_die,
+        buses_per_rb: 0x20,
+        cores_per_die: per_socket,
+        apic_socket_shift: shift,
+        apic_die_shift: 0,
+    }
+    .cpu_topologies();
+    let total_cores = topology.len();
     let mut cpu_msrs = msrs();
     if soc == AmdSoc::Turin {
         // Turin PSP/ABL initializes MMIO_CONF_BASE to 0x3ffb_0000_0000 with BusRange=9 (512 buses).
@@ -1103,6 +1123,10 @@ pub struct Phoenix {
     nbio_ioapics_extra: [IoApic; 7],
     /// The PIC's inputs, for FCH interrupts routed to it.
     isa_irqs: [Line; 16],
+    /// Serial IRQs that LPC or eSPI peripherals raise, such as a BMC's
+    /// Super I/O UART. Each reaches the FCH IOAPIC pin and the PIC input
+    /// of its number.
+    serial_irqs: Vec<(SerialIrq, Line)>,
     pub uarts: FchUarts,
     /// FCH GPIO controller (`AMD0030`) at `0xfed8_1500..0xfed8_1900` (256 pins).
     pub gpio: AmdGpio,
@@ -1744,6 +1768,7 @@ impl Phoenix {
                 }
             }),
             isa_irqs,
+            serial_irqs: Vec::new(),
             uarts,
             gpio: AmdGpio::new(256),
             pci_intr: PciIntr::default(),
@@ -1827,6 +1852,13 @@ impl Phoenix {
             upstream_bridge,
             endpoint,
         });
+    }
+
+    /// The line an LPC or eSPI peripheral raises serial IRQ `irq` on.
+    pub fn serial_irq_line(&mut self, irq: SerialIrq) -> Line {
+        let line = Line::new();
+        self.serial_irqs.push((irq, line.clone()));
+        line
     }
 
     /// Attaches a PCIe NIC endpoint behind `nic_bridge` (`00:02.1`), ensuring the
@@ -2759,6 +2791,9 @@ impl Chipset for Phoenix {
         self.hpet.tick(&mut self.ioapic);
         self.pci_intr
             .deliver_uarts(&self.uarts, &mut self.ioapic, &self.isa_irqs);
+        for (irq, line) in &self.serial_irqs {
+            irq.deliver(line, &mut self.ioapic, &self.isa_irqs);
+        }
         if let Some(buses) = &mut self.i2c {
             let amba = self.fch_mmio.powered(17);
             for (bus, (controller, line)) in buses.iter_mut().enumerate() {
@@ -3395,6 +3430,34 @@ mod tests {
             assert_eq!(eax_1e, core as u32);
             assert_eq!(ebx_1e, core as u32);
             assert_eq!(ecx_1e, 0);
+        }
+    }
+
+    /// Firmware reads CPUID 8000_0026h and halts unless the socket field
+    /// sits above the CCD field and every x2APIC ID carries its socket
+    /// there. Leaves 0xB and 8000_0008h must give the same package width.
+    #[test]
+    fn epyc_cpuid_topology_places_socket_above_ccd() {
+        for soc in [AmdSoc::Siena, AmdSoc::Genoa, AmdSoc::Turin] {
+            for sockets in [SocketCount::One, SocketCount::Two] {
+                let model = cpu_model_for_sockets(soc, sockets, CoreCount::new(2).unwrap());
+                assert_eq!(model.topology.len(), model.cores);
+                for &topo in &model.topology {
+                    let mut shifts = [0; 5];
+                    for subleaf in 0..4 {
+                        let [eax, _, ecx, _] = (model.cpuid)(0x8000_0026, subleaf, topo);
+                        shifts[(ecx >> 8 & 0xff) as usize] = eax & 31;
+                    }
+                    let [_, core, complex, ccd, socket] = shifts;
+                    let at = format!("{soc:?} {sockets:?}");
+                    assert!(core <= complex && complex <= ccd && ccd < socket, "{at}");
+                    assert_eq!(topo.apic_id >> socket, u32::from(topo.socket), "{at}");
+                    let [package_shift, ..] = (model.cpuid)(0xb, 1, topo);
+                    assert_eq!(package_shift & 31, socket, "{at}");
+                    let [_, _, sizes, _] = (model.cpuid)(0x8000_0008, 0, topo);
+                    assert_eq!(sizes >> 12 & 0xf, socket, "{at}");
+                }
+            }
         }
     }
 

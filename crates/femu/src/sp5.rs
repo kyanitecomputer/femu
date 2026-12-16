@@ -7,11 +7,13 @@ use std::io::Write;
 use std::rc::Rc;
 
 use femu_amd::fabric::{CoreCount, SocketCount};
+use femu_amd::fch::SerialIrq;
 use femu_amd::phoenix::{Phoenix, PhoenixConfig};
 use femu_amd::psp_boot::{self, PspBootOptions, PspBootSlot};
 use femu_amd::smn::AmdSoc;
 use femu_aspeed::host::{Ast2600Kcs, Ast2600SuperIo, AstVga, BmcIdentity};
 use femu_bus::Clock;
+use femu_net::{IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily};
 use femu_pci::Bdf;
 
 /// Options for building an SP5/SP6 server board.
@@ -78,19 +80,22 @@ fn build_sp5_chipset(
     soc.extra_events.borrow_mut().push(boot_summary);
 
     // AST2600 Super I/O at 0x2e/0x2f (COM1/COM2/KCS decode) + BMC SOL UARTs at 0x3f8 & 0x2f8.
+    // COM1 and COM2 interrupt on serial IRQ 4 and 3 over eSPI.
     soc.io
         .map(0x2e, 2, "ast2600_sio", Ast2600SuperIo::default())?;
+    let com1_irq = soc.serial_irq_line(SerialIrq::Irq4);
+    let com2_irq = soc.serial_irq_line(SerialIrq::Irq3);
     soc.io.map(
         0x3f8,
         8,
         "bmc_com1",
-        femu_pc::uart::Uart::new(console_writer()),
+        femu_pc::uart::Uart::new(console_writer()).with_interrupt(com1_irq),
     )?;
     soc.io.map(
         0x2f8,
         8,
         "bmc_com2",
-        femu_pc::uart::Uart::new(console_writer()),
+        femu_pc::uart::Uart::new(console_writer()).with_interrupt(com2_irq),
     )?;
 
     // AST2600 IPMI KCS channels.
@@ -139,6 +144,18 @@ pub fn tyan_s8040(
         Bdf::new(0x40, 0x05, 3),
         Some(AstVga::ast1150_bridge()),
         Box::new(AstVga::ast2600()),
+    );
+    // Onboard I210 LAN1 (lane 132, 40:05.1, the Siena NIC slot that --nic
+    // and --pxe replace) and LAN2 (lane 133, 40:05.2).
+    let i210 = |mac| {
+        let cfg = IntelGbEConfig::new(MacFamily::DiscreteI210).with_mac(mac);
+        Box::new(IntelGbE::new(cfg, Box::new(LoopbackWire::new())))
+    };
+    soc.attach_nic(i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x01]));
+    soc.attach_pcie_endpoint(
+        Bdf::new(0x40, 0x05, 2),
+        None,
+        i210([0x00, 0x16, 0x3e, 0x80, 0x40, 0x02]),
     );
     Ok(soc)
 }

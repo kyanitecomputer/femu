@@ -62,7 +62,7 @@ impl Vic {
     }
 
     /// Samples all 64 lines and returns raw active interrupt bitmap.
-    fn raw_status(&mut self) -> u64 {
+    pub(crate) fn raw_status(&mut self) -> u64 {
         let mut level = 0u64;
         for (i, line) in self.lines.iter().enumerate() {
             let bit = 1u64 << i;

@@ -25,6 +25,44 @@ const UART_SOURCES: [u8; 4] = [0x74, 0x75, 0x78, 0x79];
 pub const LEGACY_DECODE: u64 = 0xfedc_0020;
 const LEGACY_PORTS: [u16; 4] = [0x2e8, 0x2f8, 0x3e8, 0x3f8];
 
+/// A serial IRQ an LPC or eSPI peripheral raises. IRQ0 is the timer's and
+/// IRQ2 the PIC cascade, so a peripheral can have neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SerialIrq {
+    Irq1 = 1,
+    Irq3 = 3,
+    Irq4 = 4,
+    Irq5 = 5,
+    Irq6 = 6,
+    Irq7 = 7,
+    Irq8 = 8,
+    Irq9 = 9,
+    Irq10 = 10,
+    Irq11 = 11,
+    Irq12 = 12,
+    Irq13 = 13,
+    Irq14 = 14,
+    Irq15 = 15,
+}
+
+impl SerialIrq {
+    /// Carries `line` to the IOAPIC pin and the PIC input of this number.
+    /// A rise since the last call reaches both as an edge, even when the
+    /// line dropped and rose again between two calls and so reads high both
+    /// times.
+    pub(crate) fn deliver(self, line: &Line, ioapic: &mut IoApic, pic: &[Line; 16]) {
+        let (pin, input) = (self as u8, &pic[self as usize]);
+        if line.take_edge() {
+            ioapic.set_level(pin, false);
+            ioapic.set_level(pin, true);
+            input.pulse();
+        }
+        ioapic.set_level(pin, line.level());
+        input.set(line.level());
+    }
+}
+
 /// The FCH's four UARTs. UART0 writes to the console.
 pub struct FchUarts {
     uarts: [Uart; 4],
