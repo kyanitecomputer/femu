@@ -312,6 +312,10 @@ impl<S: Soc> Env for MachineEnv<'_, S> {
         }
     }
 
+    fn global_exclusive_monitor(&self) -> bool {
+        self.soc.global_exclusive_monitor()
+    }
+
     fn cp15_unmodelled(&mut self, crn: u8, opc1: u8, crm: u8, opc2: u8, write: bool, val: u32) {
         let key = (u32::from(crn) << 12)
             | (u32::from(opc1) << 8)

@@ -216,6 +216,12 @@ impl Ast2500 {
 }
 
 impl Soc for Ast2500 {
+    // The AST2500 has no global exclusive monitor: LDREX/STREX only work on
+    // non-shareable normal memory, which needs the MMU.
+    fn global_exclusive_monitor(&self) -> bool {
+        false
+    }
+
     fn memory(&mut self, addr: u32, _access: MemAccess) -> Option<Hit<'_>> {
         // 512 MiB SDRAM at 0x8000_0000..0xa000_0000 (quiet)
         if addr >= SDRAM_BASE && (addr - SDRAM_BASE) < SDRAM_SIZE as u32 {

@@ -108,6 +108,14 @@ impl Default for Cpu {
 }
 
 impl Cpu {
+    /// Whether a store-exclusive to `addr` succeeds. With the MMU off every
+    /// access is strongly ordered, shareable memory: its exclusives need a
+    /// global monitor, which the AST2500 does not have, so they always fail.
+    pub fn exclusive_monitor_ok(&self, env: &impl Env, addr: u32) -> bool {
+        self.exclusive_addr == Some(addr)
+            && (self.cp15.mmu_enabled() || env.global_exclusive_monitor())
+    }
+
     /// ARM1176JZF-S reset state: Supervisor mode, IRQ/FIQ masked, ARM state, PC = 0.
     pub fn reset() -> Self {
         Self {
@@ -427,7 +435,7 @@ impl Cpu {
         let base = if self.cp15.high_vectors() {
             0xffff_0000
         } else {
-            0x0000_0000
+            self.cp15.vbar
         };
         self.r[15] = base + vector_off;
         self.exclusive_addr = None;

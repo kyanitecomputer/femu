@@ -34,6 +34,11 @@ pub trait Env {
         false
     }
     fn on_wfi(&mut self) {}
+    /// Whether the system has a global exclusive monitor, which store-exclusives
+    /// to strongly ordered (MMU off) or shareable memory depend on.
+    fn global_exclusive_monitor(&self) -> bool {
+        true
+    }
     fn cp15_unmodelled(
         &mut self,
         _crn: u8,
@@ -63,6 +68,9 @@ pub trait Soc {
         None
     }
     fn tick(&mut self) {}
+    fn global_exclusive_monitor(&self) -> bool {
+        true
+    }
     fn next_event_ns(&self) -> Option<u64> {
         None
     }

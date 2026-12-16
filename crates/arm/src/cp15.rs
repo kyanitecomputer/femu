@@ -43,6 +43,8 @@ pub struct Cp15 {
     pub dfar: u32,
     /// Instruction Fault Address Register (c6, c0, 2).
     pub ifar: u32,
+    /// Vector Base Address Register (c12, c0, 0), Security Extensions.
+    pub vbar: u32,
     /// FCSE PID Register (c13, c0, 0).
     pub fcseidr: u32,
     /// Context ID Register (c13, c0, 1).
@@ -77,6 +79,7 @@ impl Default for Cp15 {
             ifsr: 0,
             dfar: 0,
             ifar: 0,
+            vbar: 0,
             fcseidr: 0,
             contextidr: 0,
             tpidrurw: 0,
@@ -143,6 +146,8 @@ impl Cp15 {
             (6, 0, 0, 2) => self.ifar,
             // Cache/branch/TLB ops (c7) - test & clean returns Z=1 (done)
             (7, 0, 10, 3) | (7, 0, 14, 3) => 1 << 30,
+            // Vector base address (c12)
+            (12, 0, 0, 0) => self.vbar,
             // Process/thread IDs (c13)
             (13, 0, 0, 0) => self.fcseidr,
             (13, 0, 0, 1) => self.contextidr,
@@ -230,6 +235,12 @@ impl Cp15 {
             (8, 0, _, _) => Cp15Effect::FlushTlb,
             // Cache lockdown / TCM (c9, c10)
             (9 | 10, 0, _, _) => Cp15Effect::None,
+            // Vector base address (c12); the monitor vector base is not modelled
+            (12, 0, 0, 0) => {
+                self.vbar = val & !0x1f;
+                Cp15Effect::None
+            }
+            (12, 0, 0, 1) => Cp15Effect::None,
             // Process / Thread IDs (c13)
             (13, 0, 0, 0) => {
                 self.fcseidr = val & 0xfe00_0000;

@@ -558,7 +558,7 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
             }
             // STREX
             0x18 => {
-                if cpu.exclusive_addr == Some(addr) {
+                if cpu.exclusive_monitor_ok(env, addr) {
                     if let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(rm), false) {
                         cpu.data_abort(f);
                         return Ok(());
@@ -583,7 +583,7 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
             }
             // STREXD (ARMv6K)
             0x1a => {
-                if cpu.exclusive_addr == Some(addr) {
+                if cpu.exclusive_monitor_ok(env, addr) {
                     if let Err(f) = cpu.write_mem(env, addr, Width::B4, cpu.reg(rm), false) {
                         cpu.data_abort(f);
                         return Ok(());
@@ -624,7 +624,7 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
             }
             // STREXB (ARMv6K)
             0x1c => {
-                if cpu.exclusive_addr == Some(addr) {
+                if cpu.exclusive_monitor_ok(env, addr) {
                     if let Err(f) = cpu.write_mem(env, addr, Width::B1, cpu.reg(rm) & 0xff, false) {
                         cpu.data_abort(f);
                         return Ok(());
@@ -649,7 +649,7 @@ fn exec_mul_or_sync(cpu: &mut Cpu, env: &mut impl Env, instr: u32) -> Result<(),
             }
             // STREXH (ARMv6K)
             0x1e => {
-                if cpu.exclusive_addr == Some(addr) {
+                if cpu.exclusive_monitor_ok(env, addr) {
                     if let Err(f) = cpu.write_mem(env, addr, Width::B2, cpu.reg(rm) & 0xffff, false)
                     {
                         cpu.data_abort(f);
