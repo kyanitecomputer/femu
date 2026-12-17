@@ -15,6 +15,8 @@ pub struct Scu {
     pub(crate) unlocked: bool,
     pub(crate) regs: [u32; 0x80],
     pub(crate) rng: u32,
+    /// SCU04 MAC1 (bit 0) / MAC2 (bit 1) reset bits that rose since the SoC last looked.
+    pub(crate) mac_reset_edges: u8,
 }
 
 impl Scu {
@@ -24,6 +26,7 @@ impl Scu {
             unlocked: false,
             regs: [0; 0x80],
             rng: 0x1357_9bdf,
+            mac_reset_edges: 0,
         };
         s.reset();
         s
@@ -67,6 +70,11 @@ impl Device for Scu {
             0x70 => self.regs[0x70 / 4] |= v,
             // SCU7C: reads return silicon revision, writes clear SCU70 strap bits.
             0x7c => self.regs[0x70 / 4] &= !v,
+            0x04 => {
+                let rose = v & !self.regs[1];
+                self.mac_reset_edges |= ((rose >> 11) & 3) as u8;
+                self.regs[1] = v;
+            }
             _ if off / 4 < self.regs.len() => self.regs[off / 4] = v,
             _ => {}
         }
@@ -95,6 +103,7 @@ impl Device for Scu {
 
     fn reset(&mut self) {
         self.unlocked = false;
+        self.mac_reset_edges = 0;
         self.regs.fill(0);
         // Seed with live MJ11-EC1 AST2500 A2 hardware values.
         self.set_raw(0x04, 0xf70e_a098); // sys_reset

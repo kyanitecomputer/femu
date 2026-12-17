@@ -3,10 +3,12 @@
 #![forbid(unsafe_code)]
 
 pub mod fmc;
+pub mod ftgmac100;
 pub mod gpio;
 pub mod host;
 pub mod i2c;
 pub mod lpc;
+pub mod rtl8211e;
 pub mod scu;
 pub mod snapshot;
 pub mod timer;
@@ -20,14 +22,16 @@ use femu_core::KcsBmcSide;
 use femu_core::uart::Uart;
 
 use crate::fmc::{Fmc, FmcCtrl, FmcFlashWindow};
+use crate::ftgmac100::{DmaMem, Ftgmac100};
 use crate::gpio::Gpio;
 use crate::i2c::AspeedI2c;
 use crate::lpc::Lpc;
+use crate::rtl8211e::Rtl8211e;
 use crate::scu::{Ahbc, Scu, Sdmc, Wdt};
 use crate::timer::Timers;
 use crate::vic::{
-    IRQ_LPC, IRQ_TIMER1, IRQ_TIMER2, IRQ_TIMER3, IRQ_UART1, IRQ_UART2, IRQ_UART3, IRQ_UART4,
-    IRQ_UART5, Vic,
+    IRQ_LPC, IRQ_MAC1, IRQ_MAC2, IRQ_TIMER1, IRQ_TIMER2, IRQ_TIMER3, IRQ_UART1, IRQ_UART2,
+    IRQ_UART3, IRQ_UART4, IRQ_UART5, Vic,
 };
 
 /// 512 MiB AST2500 SDRAM base and size.
@@ -64,22 +68,6 @@ struct SdhciStub {
     slot1_clk_rst: Reg<u32>,
     #[block(0x230, len = 0x1d0)]
     high: Latch<0x1d0>,
-}
-
-/// Minimal FTGMAC100 stub (`0x1e66_0000` / `0x1e68_0000`): self-clears `MACCR` SW_RST
-/// (bit 31 at `+0x50`) and `PHYCR` MIIRD/MIIWR (bits 27:26 at `+0x60`).
-#[derive(Device, Default)]
-struct MacStub {
-    #[block(0x00, len = 0x50)]
-    low: Latch<0x50>,
-    #[reg(0x50, mask = 0x7fff_ffff)]
-    maccr: Reg<u32>,
-    #[block(0x54, len = 0x0c)]
-    mid: Latch<0x0c>,
-    #[reg(0x60, mask = 0xf3ff_ffff)]
-    phycr: Reg<u32>,
-    #[block(0x64, len = 0x19c)]
-    high: Latch<0x19c>,
 }
 
 /// Minimal AST2500 ADC stub (`0x1e6e_9000`): reports Engine Initial Complete (`ADC00` bit 8)
@@ -124,8 +112,10 @@ pub struct Ast2500 {
     pub sdram: Ram,
     pub i2c: AspeedI2c,
     sdhci_scratch: SdhciStub,
-    mac1_stub: MacStub,
-    mac2_stub: MacStub,
+    /// MAC1 is the NC-SI port on MJ11: no PHY on its MDIO bus.
+    pub mac1: Ftgmac100,
+    /// MAC2 has an RTL8211E at PHY address 0.
+    pub mac2: Ftgmac100,
     adc_stub: AdcStub,
     misc_scratch: ScratchBlock,
 }
@@ -160,6 +150,8 @@ impl Ast2500 {
             vic.line(IRQ_TIMER2),
             vic.line(IRQ_TIMER3),
         );
+        let mac1 = Ftgmac100::new(clock.clone(), vic.line(IRQ_MAC1));
+        let mac2 = Ftgmac100::new(clock.clone(), vic.line(IRQ_MAC2)).with_phy(Rtl8211e::new(0));
         let wdt = Wdt::new(clock);
         let i2c = AspeedI2c::new(vic.line(12));
         // MX25L51245G 64 MiB JEDEC ID (0xc2, 0x20, 0x1a)
@@ -216,11 +208,28 @@ impl Ast2500 {
             sdram: Ram::new(SDRAM_SIZE),
             i2c,
             sdhci_scratch: SdhciStub::default(),
-            mac1_stub: MacStub::default(),
-            mac2_stub: MacStub::default(),
+            mac1,
+            mac2,
             adc_stub: AdcStub::default(),
             misc_scratch: ScratchBlock::default(),
         }
+    }
+
+    /// Applies the SCU04 reset and SCU0C clock-stop bits of the two MACs.
+    fn sync_macs(&mut self) {
+        let edges = std::mem::take(&mut self.scu.mac_reset_edges);
+        if edges & 1 != 0 {
+            self.mac1.assert_reset();
+        }
+        if edges & 2 != 0 {
+            self.mac2.assert_reset();
+        }
+        // SCU04 (system reset) and SCU0C (clock stop).
+        let (reset, clock) = (self.scu.regs[1], self.scu.regs[3]);
+        self.mac1
+            .set_power(reset & (1 << 11) != 0, clock & (1 << 20) != 0);
+        self.mac2
+            .set_power(reset & (1 << 12) != 0, clock & (1 << 21) != 0);
     }
 
     pub fn lpc_irq_line(&self) -> femu_bus::Line {
@@ -275,16 +284,22 @@ impl Soc for Ast2500 {
                 u64::from(addr - 0x1e63_0000),
                 "spi1",
             )),
-            0x1e66_0000..=0x1e66_0fff => Some(Hit::new(
-                &mut self.mac1_stub,
-                u64::from(addr - 0x1e66_0000),
-                "mac1",
-            )),
-            0x1e68_0000..=0x1e68_0fff => Some(Hit::new(
-                &mut self.mac2_stub,
-                u64::from(addr - 0x1e68_0000),
-                "mac2",
-            )),
+            0x1e66_0000..=0x1e66_0fff => {
+                self.sync_macs();
+                Some(Hit::new(
+                    &mut self.mac1,
+                    u64::from(addr - 0x1e66_0000),
+                    "mac1",
+                ))
+            }
+            0x1e68_0000..=0x1e68_0fff => {
+                self.sync_macs();
+                Some(Hit::new(
+                    &mut self.mac2,
+                    u64::from(addr - 0x1e68_0000),
+                    "mac2",
+                ))
+            }
             0x1e6c_0000..=0x1e6c_01ff => Some(Hit::new(
                 &mut self.vic,
                 u64::from(addr - 0x1e6c_0000),
@@ -402,10 +417,26 @@ impl Soc for Ast2500 {
         self.timers.tick();
         self.wdt.tick();
         self.i2c.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
+        self.sync_macs();
+        let mut mem = DmaMem::new(
+            SDRAM_BASE,
+            self.sdram.as_mut_slice(),
+            SRAM_BASE,
+            self.sram.as_mut_slice(),
+        );
+        self.mac1.tick(&mut mem);
+        self.mac2.tick(&mut mem);
     }
 
     fn next_event_ns(&self) -> Option<u64> {
-        self.timers.next_event_ns()
+        [
+            self.timers.next_event_ns(),
+            self.mac1.next_event_ns(),
+            self.mac2.next_event_ns(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn irq_pending(&mut self) -> bool {
@@ -441,8 +472,8 @@ impl Soc for Ast2500 {
         self.uart5.reset();
         self.i2c.reset();
         self.sdhci_scratch.reset();
-        self.mac1_stub.reset();
-        self.mac2_stub.reset();
+        self.mac1.reset();
+        self.mac2.reset();
         self.adc_stub.reset();
         self.misc_scratch.reset();
     }
