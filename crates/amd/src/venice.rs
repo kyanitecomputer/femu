@@ -80,8 +80,9 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x0, 0),
         [0x0000_0010, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
     ),
-    // Leaf 1: signature 00b50f01, SSE3..AVX/x2APIC(bit 21)/AES/RDRAND/OSXSAVE, FPU..SSE2/APIC/MTRR/PAE/MSR/TSC
-    ((0x1, 0), [SIGNATURE, 0x0010_0800, 0x7ef8_320b, 0x178b_fbff]),
+    // Leaf 1: signature 00b50f01, SSE3..SSE4.2/x2APIC(bit 21)/AES/RDRAND/OSXSAVE, FPU..SSE2/APIC/MTRR/PAE/MSR/TSC.
+    // FMA, AVX and F16C (ECX bits 12, 28, 29) clear: the interpreter has no AVX.
+    ((0x1, 0), [SIGNATURE, 0x0010_0800, 0x4ef8_220b, 0x178b_fbff]),
     // Leaf 5: MONITOR/MWAIT
     (
         (0x5, 0),
@@ -89,24 +90,25 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
     ),
     // Leaf 6: ARAT
     ((0x6, 0), [0x0000_0004, 0, 0, 0]),
-    // Leaf 7.0: FSGSBASE, BMI1, AVX2, SMEP, BMI2, RDSEED, ADX, SMAP, CLFLUSHOPT, SHA
+    // Leaf 7.0: FSGSBASE, BMI1, SMEP, BMI2, RDSEED, ADX, SMAP, CLFLUSHOPT, SHA (AVX2 clear)
     (
         (0x7, 0),
-        [0x0000_0000, 0x219c_91a9, 0x0040_0004, 0x0000_0000],
+        [0x0000_0000, 0x219c_9189, 0x0040_0004, 0x0000_0000],
     ),
-    // Leaf 0xd.0..2: XSAVE (x87 + SSE + AVX)
-    ((0xd, 0), [0x0000_0007, 0x0000_0340, 0x0000_0340, 0]),
-    ((0xd, 1), [0x0000_0001, 0x0000_0340, 0, 0]),
-    ((0xd, 2), [0x0000_0100, 0x0000_0240, 0, 0]),
+    // Leaf 0xd.0..1: XSAVE of x87 and SSE state, 576 bytes. The interpreter has
+    // no AVX, so there is no YMM component.
+    ((0xd, 0), [0x0000_0003, 0x0000_0240, 0x0000_0240, 0]),
+    ((0xd, 1), [0x0000_0001, 0x0000_0240, 0, 0]),
     // Extended leaf 0x8000_0000: max extended leaf 0x8000_0026
     (
         (0x8000_0000, 0),
         [0x8000_0026, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
     ),
     // Leaf 0x8000_0001: Venice signature, PkgType=2 (SP7) in EBX[31:28], LM/NX/SYSCALL/RDTSCP/1GB pages
+    // SVM and SKINIT (ECX bits 2, 12) clear: no VMRUN or SKINIT.
     (
         (0x8000_0001, 0),
-        [SIGNATURE, 0x2000_0000, 0x75c2_37ff, 0x2fd3_fbff],
+        [SIGNATURE, 0x2000_0000, 0x75c2_27fb, 0x2fd3_fbff],
     ),
     // Brand string: "AMD EPYC 9006 Venice SP7                        "
     (

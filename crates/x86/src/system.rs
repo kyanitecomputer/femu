@@ -7,8 +7,8 @@ use crate::cpu::{Cpu, Env, Exec, Fault, Segment, unimplemented};
 use crate::seg;
 
 const NT: u32 = 1 << 14;
-const RF: u32 = 1 << 16;
-const VM: u32 = 1 << 17;
+pub(crate) const RF: u32 = 1 << 16;
+pub(crate) const VM: u32 = 1 << 17;
 /// Flags a ring 0 POPF or IRET may change: the status and control flags, IOPL,
 /// NT, AC and ID.
 const WRITABLE: u32 = 0x0024_7fd5;

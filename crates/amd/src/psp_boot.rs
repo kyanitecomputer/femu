@@ -93,6 +93,19 @@ impl Am4Cpu {
         }
     }
 
+    /// Physical core slots per CCX: 4 on Zen 1 and Zen 2, 8 on Zen 3.
+    pub const fn cores_per_ccx(self) -> usize {
+        match self {
+            Self::Summit
+            | Self::Pinnacle
+            | Self::Raven
+            | Self::Picasso
+            | Self::Matisse
+            | Self::Renoir => 4,
+            Self::Vermeer | Self::Cezanne => 8,
+        }
+    }
+
     /// EFS offset of the BIOS directory pointer for this AM4 family:
     /// `bios0` (`+0x18`) ZP, `bios1` (`+0x1c`) RV/PCO, `bios2` (`+0x20`) MTS/VMR,
     /// `bios3` (`+0x28` -> `2BHD`) RN/CZN.

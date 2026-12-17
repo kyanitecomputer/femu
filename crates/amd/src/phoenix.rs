@@ -68,14 +68,15 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x0, 0),
         [0x0000_0010, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
     ),
-    // Leaf 1: signature 00a70f52, SSE3..AVX/RDRAND/OSXSAVE, FPU..SSE2/APIC/MTRR/PGE/PAE/MSR/TSC
-    // (AES-NI and PCLMULQDQ cleared so firmware/OS use software crypto instead of unimplemented opcodes;
-    // EBX[31:24] APIC ID and EBX[23:16] logical processor count patched dynamically).
-    ((0x1, 0), [SIGNATURE, 0x0010_0800, 0x7cd8_3209, 0x178b_fbff]),
-    // Leaf 7.0: FSGSBASE, BMI1, AVX2, SMEP, BMI2, RDSEED, ADX, SMAP, CLFLUSHOPT (SHA cleared)
+    // Leaf 1: signature 00a70f52, SSE3..SSE4.2/AES/PCLMULQDQ/RDRAND/OSXSAVE,
+    // FPU..SSE2/APIC/MTRR/PGE/PAE/MSR/TSC. FMA, AVX and F16C (ECX bits 12, 28,
+    // 29) clear: the interpreter has no AVX. EBX[31:24] APIC ID and EBX[23:16]
+    // logical processor count patched dynamically.
+    ((0x1, 0), [SIGNATURE, 0x0010_0800, 0x4ed8_220b, 0x178b_fbff]),
+    // Leaf 7.0: FSGSBASE, BMI1, SMEP, BMI2, RDSEED, ADX, SMAP, CLFLUSHOPT, SHA (AVX2 cleared)
     (
         (0x7, 0),
-        [0x0000_0000, 0x019c_91a9, 0x0040_0004, 0x0000_0000],
+        [0x0000_0000, 0x219c_9189, 0x0040_0004, 0x0000_0000],
     ),
     // Leaf 5: MONITOR/MWAIT, 64-byte lines, one C0 and one C1 sub-state
     // (the 8945HS's values).
@@ -97,18 +98,15 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0xb, 1),
         [0x0000_0004, 0x0000_0010, 0x0000_0201, 0x0000_0000],
     ),
-    // Leaf 0xd.0..2: XSAVE (x87 + SSE + AVX YMM_Hi128 at offset 0x240, size 0x100 -> total 0x340)
+    // Leaf 0xd.0..1: XSAVE of x87 and SSE state, 576 bytes. The interpreter has
+    // no AVX, so there is no YMM component.
     (
         (0xd, 0),
-        [0x0000_0007, 0x0000_0340, 0x0000_0340, 0x0000_0000],
+        [0x0000_0003, 0x0000_0240, 0x0000_0240, 0x0000_0000],
     ),
     (
         (0xd, 1),
-        [0x0000_0001, 0x0000_0340, 0x0000_0000, 0x0000_0000],
-    ),
-    (
-        (0xd, 2),
-        [0x0000_0100, 0x0000_0240, 0x0000_0000, 0x0000_0000],
+        [0x0000_0001, 0x0000_0240, 0x0000_0000, 0x0000_0000],
     ),
     // Extended leaf 0x8000_0000: "AuthenticAMD", max extended leaf 0x8000_0021
     (
@@ -116,9 +114,10 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         [0x8000_0021, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
     ),
     // Leaf 0x8000_0001: signature + package nibble 5 in EBX, LM/NX/SYSCALL/RDTSCP/1GB pages in EDX.
+    // SVM and SKINIT (ECX bits 2, 12) clear: no VMRUN or SKINIT.
     (
         (0x8000_0001, 0),
-        [SIGNATURE, 0x5000_0000, 0x75c2_37ff, 0x2fd3_fbff],
+        [SIGNATURE, 0x5000_0000, 0x75c2_27fb, 0x2fd3_fbff],
     ),
     // Brand string: "AMD Ryzen 9 8945HS w/ Radeon 780M Graphics      "
     (
@@ -148,7 +147,7 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
     // Address sizes: 48-bit physical, 48-bit virtual (NC/ApicIdSize patched per core count)
     ((0x8000_0008, 0), [0x0000_3030, 0x3193_f257, 0x0000_4000, 0]),
     // SVM (0x8000_000a): revision 1, 32768 ASIDs, the 8945HS's features.
-    // VMRUN isn't implemented; enabling SVM is (EFER.SVME, VM_HSAVE_PA).
+    // Unused while 0x8000_0001 ECX bit 2 is clear.
     (
         (0x8000_000a, 0),
         [0x0000_0001, 0x0000_8000, 0x0000_0000, 0x1ebf_9cff],
@@ -3398,11 +3397,8 @@ mod tests {
         let model = ryzen_8945hs();
         let topo = CpuTopology::flat(0, model.cores);
         let [xcr0_lo, cur_size, max_size, _] = (model.cpuid)(0xd, 0, topo);
-        assert_eq!(xcr0_lo, 0x7); // x87 + SSE + AVX
-        let [avx_size, avx_offset, _, _] = (model.cpuid)(0xd, 2, topo);
-        assert_eq!(avx_offset, 576);
-        assert_eq!(avx_size, 256);
-        assert_eq!(avx_offset + avx_size, cur_size);
+        assert_eq!(xcr0_lo, 0x3); // x87 + SSE
+        assert_eq!(cur_size, 576);
         assert_eq!(cur_size, max_size);
     }
 

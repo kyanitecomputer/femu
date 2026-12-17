@@ -13,12 +13,15 @@
 
 mod alu;
 mod cpu;
+mod crypto;
 mod exec;
+pub mod isa;
+mod pcmpstr;
 mod simd;
 mod system;
 
 pub use alu::{AF, CF, DF, IF, OF, PF, SF, STATUS, TF, ZF};
-pub use cpu::{Cpu, DecodeCache, Env, Fault, Outcome, Segment, SmmFormat, Table, Trap};
+pub use cpu::{Cpu, CpuVendor, DecodeCache, Env, Fault, Outcome, Segment, SmmFormat, Table, Trap};
 pub use femu_bus::Width;
 
 pub mod arith {

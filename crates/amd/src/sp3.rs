@@ -175,9 +175,9 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
         0x1 => [
             sig,
             (apic_id << 24) | ((per_socket & 0xff) << 16) | 0x0000_0800,
-            // Advertise x2APIC (bit 21). AVX is hidden, and with it FMA and
-            // F16C, which need the YMM state. AES-NI and SSE4.2 are clear too.
-            0x44c8_220b | (1 << 21),
+            // Advertise x2APIC (bit 21) and AES-NI. AVX is hidden, and with it
+            // FMA and F16C, which need the YMM state.
+            0x46d8_220b | (1 << 21),
             0x178b_fbff,
         ],
         0x5 => [0x0000_0040, 0x0000_0040, 0x0000_0003, 0x0000_0011],
@@ -197,8 +197,8 @@ fn cpuid_sp3(generation: Sp3Gen, leaf: u32, subleaf: u32, topology: CpuTopology)
             _ => [0; 4],
         },
         0x8000_0000 => [0x8000_0021, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
-        // EBX[31:28] = 4 (Socket SP3)!
-        0x8000_0001 => [sig, 0x4000_0000, 0x75c2_37ff, 0x2fd3_fbff],
+        // EBX[31:28] = 4 (Socket SP3)! SVM and SKINIT (ECX bits 2, 12) clear.
+        0x8000_0001 => [sig, 0x4000_0000, 0x75c2_27fb, 0x2fd3_fbff],
         // Brand string
         0x8000_0002 => match generation {
             Sp3Gen::Rome => [0x2044_4d41, 0x4359_5045, 0x3537_2020, 0x2050_3230],

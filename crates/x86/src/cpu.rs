@@ -4,6 +4,7 @@ use femu_bus::Width;
 use iced_x86::{Decoder, DecoderOptions, Formatter, Instruction, NasmFormatter};
 
 use crate::alu::{DF, IF};
+use crate::isa::XsaveLayout;
 use crate::{gpr, seg};
 
 /// Everything outside the processor that an instruction can reach.
@@ -136,6 +137,9 @@ pub(crate) const CR0_PG: u64 = 1 << 31;
 pub(crate) const CR4_PAE: u64 = 1 << 5;
 pub(crate) const EFER_LME: u64 = 1 << 8;
 pub(crate) const EFER_LMA: u64 = 1 << 10;
+pub(crate) const IA32_SYSENTER_CS: u32 = 0x174;
+pub(crate) const IA32_SYSENTER_ESP: u32 = 0x175;
+pub(crate) const IA32_SYSENTER_EIP: u32 = 0x176;
 pub(crate) const IA32_EFER: u32 = 0xc000_0080;
 pub(crate) const IA32_STAR: u32 = 0xc000_0081;
 pub(crate) const IA32_LSTAR: u32 = 0xc000_0082;
@@ -144,6 +148,14 @@ pub(crate) const IA32_FMASK: u32 = 0xc000_0084;
 pub(crate) const IA32_FS_BASE: u32 = 0xc000_0100;
 pub(crate) const IA32_GS_BASE: u32 = 0xc000_0101;
 pub(crate) const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
+
+/// Whose architecture the processor follows where Intel and AMD differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CpuVendor {
+    #[default]
+    Intel,
+    Amd,
+}
 
 /// SMM state-save area layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -173,6 +185,10 @@ pub struct Cpu {
     pub lstar: u64,
     pub cstar: u64,
     pub fmask: u64,
+    /// IA32_SYSENTER_CS, IA32_SYSENTER_ESP and IA32_SYSENTER_EIP.
+    pub sysenter_cs: u64,
+    pub sysenter_esp: u64,
+    pub sysenter_eip: u64,
     pub kernel_gs_base: u64,
     pub dr: [u64; 8],
     /// The MMX registers. Early firmware keeps values in them while there is
@@ -196,6 +212,10 @@ pub struct Cpu {
     pub smbase: u64,
     /// Layout of the SMM state-save area (Intel vs AMD64).
     pub smm_format: SmmFormat,
+    /// Decides the instructions whose behavior differs between vendors.
+    pub vendor: CpuVendor,
+    /// The XSAVE state the processor supports; `None` without XSAVE.
+    pub xsave: Option<XsaveLayout>,
     pub halted: bool,
     /// Set by an instruction that holds off interrupts until the next one has
     /// run (MOV SS, POP SS, STI).
@@ -343,6 +363,9 @@ impl Cpu {
             lstar: 0,
             cstar: 0,
             fmask: 0,
+            sysenter_cs: 0,
+            sysenter_esp: 0,
+            sysenter_eip: 0,
             kernel_gs_base: 0,
             dr: [0, 0, 0, 0, 0, 0, 0xffff_0ff0, 0x400],
             mm: [0; 8],
@@ -356,6 +379,8 @@ impl Cpu {
             smm: false,
             smbase: 0x3_0000,
             smm_format: SmmFormat::Intel,
+            vendor: CpuVendor::Intel,
+            xsave: None,
             halted: false,
             interrupt_shadow: false,
             last_io: None,

@@ -1,13 +1,19 @@
 //! Instruction semantics.
 
+mod vector;
+
 use femu_bus::Width;
-use iced_x86::{Code, ConditionCode, EncodingKind, Instruction, Mnemonic, OpKind, Register};
+use iced_x86::{
+    Code, ConditionCode, CpuidFeature, EncodingKind, Instruction, Mnemonic, OpKind, Register,
+};
 
 use crate::alu::{self, AF, CF, DF, IF, OF, PF, SF, STATUS, Shift, ZF};
 use crate::cpu::{
-    CR0_PG, CR4_PAE, Cpu, EFER_LMA, EFER_LME, Env, Exec, Fault, IA32_CSTAR, IA32_EFER, IA32_FMASK,
-    IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR, Table, unimplemented,
+    CR0_PG, CR4_PAE, Cpu, CpuVendor, EFER_LMA, EFER_LME, Env, Exec, Fault, IA32_CSTAR, IA32_EFER,
+    IA32_FMASK, IA32_FS_BASE, IA32_GS_BASE, IA32_KERNEL_GS_BASE, IA32_LSTAR, IA32_STAR,
+    IA32_SYSENTER_CS, IA32_SYSENTER_EIP, IA32_SYSENTER_ESP, Table, unimplemented,
 };
+use crate::system::{RF, VM};
 use crate::{gpr, seg, simd};
 
 /// How many iterations of a repeated string instruction run per step. The
@@ -18,6 +24,28 @@ fn width_of(bytes: usize) -> Exec<Width> {
     match Width::from_bytes(bytes) {
         Some(width) => Ok(width),
         None => unimplemented(format!("{bytes}-byte operand")),
+    }
+}
+
+/// The arithmetic of ADD, SUB, MUL and DIV in their PS and SS forms.
+fn sse_op_f32(mnemonic: Mnemonic) -> fn(f32, f32) -> f32 {
+    use Mnemonic as M;
+    match mnemonic {
+        M::Addps | M::Addss => |x, y| x + y,
+        M::Subps | M::Subss => |x, y| x - y,
+        M::Mulps | M::Mulss => |x, y| x * y,
+        _ => |x, y| x / y,
+    }
+}
+
+/// The arithmetic of ADD, SUB, MUL and DIV in their PD and SD forms.
+fn sse_op_f64(mnemonic: Mnemonic) -> fn(f64, f64) -> f64 {
+    use Mnemonic as M;
+    match mnemonic {
+        M::Addpd | M::Addsd => |x, y| x + y,
+        M::Subpd | M::Subsd => |x, y| x - y,
+        M::Mulpd | M::Mulsd => |x, y| x * y,
+        _ => |x, y| x / y,
     }
 }
 
@@ -277,6 +305,17 @@ impl Cpu {
         }
     }
 
+    /// Whether a VEX instruction may run. One that uses vector state needs
+    /// CR4.OSXSAVE and XCR0 bits 1 and 2 (SDM Vol. 1 14.3); the VEX-encoded
+    /// general-register instructions of BMI1 and BMI2 do not.
+    fn vex_enabled(&self, instr: &Instruction) -> bool {
+        let gpr_only = instr
+            .cpuid_features()
+            .iter()
+            .all(|f| matches!(f, CpuidFeature::BMI1 | CpuidFeature::BMI2));
+        gpr_only || self.cr4 & (1 << 18) != 0 && self.xcr0 & 0b110 == 0b110
+    }
+
     fn ensure_vex(instr: &Instruction) -> Exec {
         if instr.encoding() != EncodingKind::VEX {
             return unimplemented(format!(
@@ -450,7 +489,7 @@ impl Cpu {
     pub(crate) fn execute(&mut self, env: &mut impl Env, instr: &Instruction) -> Exec {
         use Mnemonic as M;
 
-        if instr.is_invalid() {
+        if instr.is_invalid() || instr.encoding() == EncodingKind::VEX && !self.vex_enabled(instr) {
             return Err(Fault::InvalidOpcode.into());
         }
         if let Some((op, width)) = string_op(instr) {
@@ -482,7 +521,8 @@ impl Cpu {
             | M::Prefetcht2
             | M::Prefetchnta
             | M::Prefetchw
-            | M::Clflushopt => {}
+            | M::Clflushopt
+            | M::Clwb => {}
             M::Ud1 | M::Ud2 => return Err(Fault::InvalidOpcode.into()),
             M::Mov => return self.mov(env, instr),
             // A non-temporal store is a store: there is no cache to bypass.
@@ -521,22 +561,14 @@ impl Cpu {
                 self.write_xmm(env, instr, 0, value)?;
             }
             M::Addpd | M::Subpd | M::Mulpd | M::Divpd => {
-                let dst_reg = instr.op_register(0).number();
-                let a = self.xmm[dst_reg];
-                let b = self.read_xmm(env, instr, 1)?;
-                let op = |x: f64, y: f64| match instr.mnemonic() {
-                    M::Addpd => x + y,
-                    M::Subpd => x - y,
-                    M::Mulpd => x * y,
-                    M::Divpd => x / y,
-                    _ => unreachable!(),
-                };
-                let lo = op(f64::from_bits(a as u64), f64::from_bits(b as u64));
-                let hi = op(
-                    f64::from_bits((a >> 64) as u64),
-                    f64::from_bits((b >> 64) as u64),
-                );
-                self.xmm[dst_reg] = u128::from(lo.to_bits()) | (u128::from(hi.to_bits()) << 64);
+                let dst = instr.op_register(0).number();
+                let op = sse_op_f64(instr.mnemonic());
+                let (a, b) = (self.xmm[dst], self.read_xmm(env, instr, 1)?);
+                let (x, y) = (simd::f64_lanes(a), simd::f64_lanes(b));
+                self.xmm[dst] = simd::from_f64_lanes([
+                    simd::sse_f64(x[0], y[0], op),
+                    simd::sse_f64(x[1], y[1], op),
+                ]);
             }
             M::Movsd | M::Movss => {
                 let is_64 = instr.mnemonic() == M::Movsd;
@@ -579,19 +611,6 @@ impl Cpu {
                     res |= lane << (i * 32);
                 }
                 self.write_xmm(env, instr, 0, res)?;
-            }
-            M::Pshufb => {
-                let dst = self.read_xmm(env, instr, 0)?.to_le_bytes();
-                let mask = self.read_xmm(env, instr, 1)?.to_le_bytes();
-                let mut out = [0u8; 16];
-                for i in 0..16 {
-                    out[i] = if mask[i] & 0x80 != 0 {
-                        0
-                    } else {
-                        dst[usize::from(mask[i] & 0x0f)]
-                    };
-                }
-                self.write_xmm(env, instr, 0, u128::from_le_bytes(out))?;
             }
             M::Palignr => {
                 let dst_reg = instr.op_register(0);
@@ -711,31 +730,24 @@ impl Cpu {
                     self.write_linear(env, self.linear(seg, off), Width::B8, v)?;
                 }
             }
-            M::Addss | M::Subss | M::Mulss | M::Divss | M::Minss | M::Maxss => {
+            M::Addss | M::Subss | M::Mulss | M::Divss => {
+                let dst = instr.op_register(0).number();
+                let b = self.read_xmm_lo32(env, instr, 1)?;
+                let res = simd::sse_f32(self.xmm[dst] as u32, b, sse_op_f32(instr.mnemonic()));
+                self.xmm[dst] = (self.xmm[dst] & !0xffff_ffffu128) | u128::from(res);
+            }
+            // MINSS and MAXSS return the second operand when either is a NaN
+            // or both are zero, which is what the comparison gives.
+            M::Minss | M::Maxss => {
                 let dst_idx = instr.op_register(0).number();
                 let a = f32::from_bits(self.xmm[dst_idx] as u32);
                 let b = f32::from_bits(self.read_xmm_lo32(env, instr, 1)?);
-                let res = match instr.mnemonic() {
-                    M::Addss => a + b,
-                    M::Subss => a - b,
-                    M::Mulss => a * b,
-                    M::Divss => a / b,
-                    M::Minss => {
-                        if a < b {
-                            a
-                        } else {
-                            b
-                        }
-                    }
-                    M::Maxss => {
-                        if a > b {
-                            a
-                        } else {
-                            b
-                        }
-                    }
-                    _ => unreachable!(),
+                let first = if instr.mnemonic() == M::Minss {
+                    a < b
+                } else {
+                    a > b
                 };
+                let res = if first { a } else { b };
                 self.xmm[dst_idx] =
                     (self.xmm[dst_idx] & !0xffff_ffffu128) | u128::from(res.to_bits());
             }
@@ -745,31 +757,22 @@ impl Cpu {
                 self.xmm[dst_idx] =
                     (self.xmm[dst_idx] & !0xffff_ffffu128) | u128::from(b.sqrt().to_bits());
             }
-            M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Minsd | M::Maxsd => {
+            M::Addsd | M::Subsd | M::Mulsd | M::Divsd => {
+                let dst = instr.op_register(0).number();
+                let b = self.read_xmm_lo64(env, instr, 1)?;
+                let res = simd::sse_f64(self.xmm[dst] as u64, b, sse_op_f64(instr.mnemonic()));
+                self.xmm[dst] = (self.xmm[dst] & !0xffff_ffff_ffff_ffffu128) | u128::from(res);
+            }
+            M::Minsd | M::Maxsd => {
                 let dst_idx = instr.op_register(0).number();
                 let a = f64::from_bits(self.xmm[dst_idx] as u64);
                 let b = f64::from_bits(self.read_xmm_lo64(env, instr, 1)?);
-                let res = match instr.mnemonic() {
-                    M::Addsd => a + b,
-                    M::Subsd => a - b,
-                    M::Mulsd => a * b,
-                    M::Divsd => a / b,
-                    M::Minsd => {
-                        if a < b {
-                            a
-                        } else {
-                            b
-                        }
-                    }
-                    M::Maxsd => {
-                        if a > b {
-                            a
-                        } else {
-                            b
-                        }
-                    }
-                    _ => unreachable!(),
+                let first = if instr.mnemonic() == M::Minsd {
+                    a < b
+                } else {
+                    a > b
                 };
+                let res = if first { a } else { b };
                 self.xmm[dst_idx] =
                     (self.xmm[dst_idx] & !0xffff_ffff_ffff_ffffu128) | u128::from(res.to_bits());
             }
@@ -885,31 +888,21 @@ impl Cpu {
                 }
                 self.xmm[dst_idx] = res;
             }
-            M::Roundss => {
-                let dst_idx = instr.op_register(0).number();
-                let v = f32::from_bits(self.read_xmm_lo32(env, instr, 1)?);
+            M::Roundss | M::Roundsd => {
+                let dst = instr.op_register(0).number();
                 let imm = instr.immediate8();
-                let rc = if (imm & 4) != 0 {
+                let rc = if imm & 4 != 0 {
                     self.mxcsr_rc()
                 } else {
                     imm & 3
                 };
-                let r = simd::round_f32_mode(v, rc);
-                self.xmm[dst_idx] =
-                    (self.xmm[dst_idx] & !0xffff_ffffu128) | u128::from(r.to_bits());
-            }
-            M::Roundsd => {
-                let dst_idx = instr.op_register(0).number();
-                let v = f64::from_bits(self.read_xmm_lo64(env, instr, 1)?);
-                let imm = instr.immediate8();
-                let rc = if (imm & 4) != 0 {
-                    self.mxcsr_rc()
+                self.xmm[dst] = if instr.mnemonic() == M::Roundss {
+                    let v = simd::round_f32_bits(self.read_xmm_lo32(env, instr, 1)?, rc);
+                    (self.xmm[dst] & !0xffff_ffffu128) | u128::from(v)
                 } else {
-                    imm & 3
+                    let v = simd::round_f64_bits(self.read_xmm_lo64(env, instr, 1)?, rc);
+                    (self.xmm[dst] & !0xffff_ffff_ffff_ffffu128) | u128::from(v)
                 };
-                let r = simd::round_f64_mode(v, rc);
-                self.xmm[dst_idx] =
-                    (self.xmm[dst_idx] & !0xffff_ffff_ffff_ffffu128) | u128::from(r.to_bits());
             }
             M::Pmovmskb => {
                 let src_reg = instr.op_register(1);
@@ -930,26 +923,6 @@ impl Cpu {
                     }
                 }
                 self.write(env, instr, 0, mask)?;
-            }
-            M::Punpcklbw | M::Punpcklwd | M::Punpckldq | M::Punpcklqdq => {
-                let dst_reg = instr.op_register(0);
-                let a = self.xmm[dst_reg.number()].to_le_bytes();
-                let b = self.read_xmm(env, instr, 1)?.to_le_bytes();
-                let elem = match instr.mnemonic() {
-                    M::Punpcklbw => 1,
-                    M::Punpcklwd => 2,
-                    M::Punpckldq => 4,
-                    M::Punpcklqdq => 8,
-                    _ => unreachable!(),
-                };
-                let mut out = [0u8; 16];
-                for i in 0..(8 / elem) {
-                    out[i * 2 * elem..i * 2 * elem + elem]
-                        .copy_from_slice(&a[i * elem..(i + 1) * elem]);
-                    out[(i * 2 + 1) * elem..(i * 2 + 2) * elem]
-                        .copy_from_slice(&b[i * elem..(i + 1) * elem]);
-                }
-                self.xmm[dst_reg.number()] = u128::from_le_bytes(out);
             }
             M::Paddb
             | M::Paddw
@@ -1135,27 +1108,6 @@ impl Cpu {
                 let src = self.xmm[instr.op_register(1).number()];
                 self.xmm[instr.op_register(0).number()] =
                     (dst & !0xffff_ffff_ffff_ffff) | (src >> 64);
-            }
-            M::Punpckhbw | M::Punpckhwd | M::Punpckhdq | M::Punpckhqdq => {
-                let dst_reg = instr.op_register(0);
-                let a = self.xmm[dst_reg.number()].to_le_bytes();
-                let b = self.read_xmm(env, instr, 1)?.to_le_bytes();
-                let elem = match instr.mnemonic() {
-                    M::Punpckhbw => 1,
-                    M::Punpckhwd => 2,
-                    M::Punpckhdq => 4,
-                    M::Punpckhqdq => 8,
-                    _ => unreachable!(),
-                };
-                let mut out = [0u8; 16];
-                for i in 0..(8 / elem) {
-                    let src_off = 8 + i * elem;
-                    out[i * 2 * elem..i * 2 * elem + elem]
-                        .copy_from_slice(&a[src_off..src_off + elem]);
-                    out[(i * 2 + 1) * elem..(i * 2 + 2) * elem]
-                        .copy_from_slice(&b[src_off..src_off + elem]);
-                }
-                self.xmm[dst_reg.number()] = u128::from_le_bytes(out);
             }
             M::Pslldq => {
                 let reg = instr.op_register(0);
@@ -1684,15 +1636,15 @@ impl Cpu {
                 self.set_reg(gpr::DX, Width::B4, self.xcr0 >> 32);
             }
             M::Xsetbv => {
-                if self.cr4 & (1 << 18) == 0 {
+                let Some(xsave) = self.xsave.filter(|_| self.cr4 & (1 << 18) != 0) else {
                     return Err(Fault::InvalidOpcode.into());
-                }
+                };
                 if self.cpl() != 0 || self.gpr[gpr::CX] as u32 != 0 {
                     return Err(Fault::GeneralProtection(0).into());
                 }
                 let val = (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
-                // x87 (bit 0) must be set; AVX (bit 2) requires SSE (bit 1); no unsupported bits.
-                if val & 1 == 0 || (val & 4 != 0 && val & 2 == 0) || val & !7 != 0 {
+                // x87 (bit 0) must be set; AVX (bit 2) requires SSE (bit 1).
+                if val & 1 == 0 || (val & 4 != 0 && val & 2 == 0) || val & !xsave.supported() != 0 {
                     return Err(Fault::GeneralProtection(0).into());
                 }
                 self.xcr0 = val;
@@ -1709,29 +1661,45 @@ impl Cpu {
             | M::Xsaves64 => {
                 let (segment, offset) = self.effective_address(instr)?;
                 let base = self.linear(segment, offset);
-                for off in (0..512u64).step_by(8) {
-                    self.write_linear(env, base.wrapping_add(off), Width::B8, 0)?;
-                }
-                self.write_linear(env, base, Width::B2, u64::from(self.fpu_cw))?;
-                self.write_linear(env, base.wrapping_add(2), Width::B2, u64::from(self.fpu_sw))?;
-                self.write_linear(
-                    env,
-                    base.wrapping_add(0x18),
-                    Width::B4,
-                    u64::from(self.mxcsr),
-                )?;
-                self.write_linear(env, base.wrapping_add(0x1c), Width::B4, 0x0000_ffff)?;
-                for (i, &m) in self.mm.iter().enumerate() {
-                    self.write_linear(env, base.wrapping_add(0x20 + i as u64 * 16), Width::B8, m)?;
-                }
-                for (i, &x) in self.xmm.iter().enumerate() {
-                    let at = base.wrapping_add(0xa0 + i as u64 * 16);
-                    self.write_linear(env, at, Width::B8, x as u64)?;
-                    self.write_linear(env, at.wrapping_add(8), Width::B8, (x >> 64) as u64)?;
-                }
-                if !matches!(instr.mnemonic(), M::Fxsave | M::Fxsave64) {
+                let fxsave = matches!(instr.mnemonic(), M::Fxsave | M::Fxsave64);
+                // The requested-feature bitmap: XSAVE stores only the
+                // components in XCR0 and EDX:EAX; FXSAVE stores x87 and SSE.
+                let bv = if fxsave {
+                    0b11
+                } else {
                     let mask = (self.reg(gpr::DX, Width::B4) << 32) | self.reg(gpr::AX, Width::B4);
-                    let bv = self.xcr0 & mask;
+                    self.xcr0 & mask
+                };
+                if bv & 1 != 0 {
+                    for off in (0..0x18u64).chain(0x20..0xa0).step_by(8) {
+                        self.write_linear(env, base.wrapping_add(off), Width::B8, 0)?;
+                    }
+                    self.write_linear(env, base, Width::B2, u64::from(self.fpu_cw))?;
+                    self.write_linear(
+                        env,
+                        base.wrapping_add(2),
+                        Width::B2,
+                        u64::from(self.fpu_sw),
+                    )?;
+                    for (i, &m) in self.mm.iter().enumerate() {
+                        let at = base.wrapping_add(0x20 + i as u64 * 16);
+                        self.write_linear(env, at, Width::B8, m)?;
+                    }
+                }
+                // MXCSR belongs to both SSE and AVX state.
+                if bv & 0b110 != 0 {
+                    let at = base.wrapping_add(0x18);
+                    self.write_linear(env, at, Width::B4, u64::from(self.mxcsr))?;
+                    self.write_linear(env, at.wrapping_add(4), Width::B4, 0x0000_ffff)?;
+                }
+                if bv & 0b10 != 0 {
+                    for (i, &x) in self.xmm.iter().enumerate() {
+                        let at = base.wrapping_add(0xa0 + i as u64 * 16);
+                        self.write_linear(env, at, Width::B8, x as u64)?;
+                        self.write_linear(env, at.wrapping_add(8), Width::B8, (x >> 64) as u64)?;
+                    }
+                }
+                if !fxsave {
                     let compact = matches!(
                         instr.mnemonic(),
                         M::Xsavec | M::Xsavec64 | M::Xsaves | M::Xsaves64
@@ -2242,6 +2210,40 @@ impl Cpu {
                 self.set_flag(ZF, count == 0);
                 self.write(env, instr, 0, u64::from(count))?;
             }
+            M::Movbe => {
+                let value = self.read(env, instr, 1)?;
+                let swapped = match self.width(instr, 0)? {
+                    Width::B2 => u64::from((value as u16).swap_bytes()),
+                    Width::B4 => u64::from((value as u32).swap_bytes()),
+                    _ => value.swap_bytes(),
+                };
+                self.write(env, instr, 0, swapped)?;
+            }
+            M::Pdep | M::Pext => {
+                let w = self.width(instr, 0)?;
+                let src = self.read(env, instr, 1)? & w.mask();
+                let mask = self.read(env, instr, 2)? & w.mask();
+                let deposit = instr.mnemonic() == M::Pdep;
+                // The set bits of the mask, lowest first, pair with the low bits.
+                let result = (0..64).filter(|bit| mask >> bit & 1 != 0).enumerate().fold(
+                    0u64,
+                    |acc, (low, bit)| {
+                        let (from, to) = if deposit { (low, bit) } else { (bit, low) };
+                        acc | (src >> from & 1) << to
+                    },
+                );
+                self.write(env, instr, 0, result)?;
+            }
+            // ADCX carries through CF only, ADOX through OF only.
+            M::Adcx | M::Adox => {
+                let w = self.width(instr, 0)?;
+                let flag = if instr.mnemonic() == M::Adcx { CF } else { OF };
+                let a = self.read(env, instr, 0)? & w.mask();
+                let b = self.read(env, instr, 1)? & w.mask();
+                let sum = u128::from(a) + u128::from(b) + u128::from(self.flags & flag != 0);
+                self.set_flag(flag, sum >> w.bits() != 0);
+                self.write(env, instr, 0, sum as u64 & w.mask())?;
+            }
             M::Popcnt => {
                 let w = self.width(instr, 0)?;
                 let src = self.read(env, instr, 1)? & w.mask();
@@ -2560,6 +2562,70 @@ impl Cpu {
                     long: false,
                 };
             }
+            // AMD has no SYSENTER or SYSEXIT in long mode (APM vol. 3).
+            M::Sysenter | M::Sysexit | M::Sysexitq
+                if self.vendor == CpuVendor::Amd && self.efer & EFER_LMA != 0 =>
+            {
+                return Err(Fault::InvalidOpcode.into());
+            }
+            M::Sysenter => {
+                let cs = (self.sysenter_cs as u16) & !3;
+                if !self.protected() || cs == 0 {
+                    return Err(Fault::GeneralProtection(0).into());
+                }
+                let long = self.efer & EFER_LMA != 0;
+                self.flags &= !(IF | VM | RF);
+                self.seg[seg::CS] = crate::Segment {
+                    selector: cs,
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: !long,
+                    long,
+                };
+                self.seg[seg::SS] = crate::Segment {
+                    selector: cs.wrapping_add(8),
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: true,
+                    long: false,
+                };
+                if long {
+                    self.gpr[gpr::SP] = self.sysenter_esp;
+                    self.ip = self.sysenter_eip;
+                } else {
+                    self.set_reg(gpr::SP, Width::B4, self.sysenter_esp);
+                    self.ip = self.sysenter_eip & 0xffff_ffff;
+                }
+            }
+            M::Sysexit | M::Sysexitq => {
+                let cs = (self.sysenter_cs as u16) & !3;
+                if !self.protected() || self.cpl() != 0 || cs == 0 {
+                    return Err(Fault::GeneralProtection(0).into());
+                }
+                let long = instr.mnemonic() == M::Sysexitq;
+                let (code, stack) = if long { (32, 40) } else { (16, 24) };
+                self.seg[seg::CS] = crate::Segment {
+                    selector: cs.wrapping_add(code) | 3,
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: !long,
+                    long,
+                };
+                self.seg[seg::SS] = crate::Segment {
+                    selector: cs.wrapping_add(stack) | 3,
+                    base: 0,
+                    limit: 0xffff_ffff,
+                    big: true,
+                    long: false,
+                };
+                if long {
+                    self.gpr[gpr::SP] = self.gpr[gpr::CX];
+                    self.ip = self.gpr[gpr::DX];
+                } else {
+                    self.set_reg(gpr::SP, Width::B4, self.gpr[gpr::CX]);
+                    self.ip = self.gpr[gpr::DX] & 0xffff_ffff;
+                }
+            }
             M::Sysret | M::Sysretq => {
                 self.ip = self.gpr[gpr::CX];
                 self.flags = ((self.gpr[11] as u32) & 0x003c_7fd7) | 2;
@@ -2725,6 +2791,8 @@ impl Cpu {
             }
             M::Clts => self.cr0 &= !(1 << 3),
             M::Invd | M::Wbinvd => env.cache_invalidated(),
+            // Write-back without invalidation: there is nothing to write back.
+            M::Wbnoinvd => {}
             M::Invlpg | M::Invpcid => self.flush_tlb(),
             M::Clflush | M::Prefetch | M::Serialize | M::Endbr32 | M::Endbr64 => {}
             M::Cpuid => {
@@ -2739,6 +2807,13 @@ impl Cpu {
                         regs[2] &= !(1 << 27);
                     }
                 }
+                // EBX is the XSAVE area size for the components XCR0 enables.
+                if leaf == 0xd
+                    && subleaf == 0
+                    && let Some(xsave) = self.xsave
+                {
+                    regs[1] = xsave.size(self.xcr0);
+                }
                 for (index, value) in [gpr::AX, gpr::BX, gpr::CX, gpr::DX].into_iter().zip(regs) {
                     self.set_reg(index, Width::B4, value.into());
                 }
@@ -2747,6 +2822,9 @@ impl Cpu {
                 let index = self.gpr[gpr::CX] as u32;
                 let value = match index {
                     IA32_EFER => self.efer,
+                    IA32_SYSENTER_CS => self.sysenter_cs,
+                    IA32_SYSENTER_ESP => self.sysenter_esp,
+                    IA32_SYSENTER_EIP => self.sysenter_eip,
                     IA32_STAR => self.star,
                     IA32_LSTAR => self.lstar,
                     IA32_CSTAR => self.cstar,
@@ -2763,6 +2841,9 @@ impl Cpu {
                 let index = self.gpr[gpr::CX] as u32;
                 let value = self.reg(gpr::DX, Width::B4) << 32 | self.reg(gpr::AX, Width::B4);
                 match index {
+                    IA32_SYSENTER_CS => self.sysenter_cs = value,
+                    IA32_SYSENTER_ESP => self.sysenter_esp = value,
+                    IA32_SYSENTER_EIP => self.sysenter_eip = value,
                     IA32_STAR => self.star = value,
                     IA32_LSTAR => self.lstar = value,
                     IA32_CSTAR => self.cstar = value,
@@ -2784,6 +2865,41 @@ impl Cpu {
                 let value = env.rdtsc();
                 self.set_reg(gpr::AX, Width::B4, value);
                 self.set_reg(gpr::DX, Width::B4, value >> 32);
+            }
+            M::Rdpid => {
+                let aux = env.rdmsr(0xc000_0103).unwrap_or(0);
+                self.write(env, instr, 0, aux)?;
+            }
+            // AMD RDPRU: register 0 is MPERF, 1 is APERF; others read as
+            // zero with CF clear.
+            M::Rdpru => {
+                let msr = match self.gpr[gpr::CX] as u32 {
+                    0 => Some(0xe7),
+                    1 => Some(0xe8),
+                    _ => None,
+                };
+                let value = msr.map_or(0, |index| env.rdmsr(index).unwrap_or(0));
+                self.set_reg(gpr::AX, Width::B4, value);
+                self.set_reg(gpr::DX, Width::B4, value >> 32);
+                self.flags &= !STATUS;
+                self.set_flag(CF, msr.is_some());
+            }
+            // Zeroes the 64-byte line rAX points into.
+            M::Clzero => {
+                let width = match instr.code() {
+                    Code::Clzerow => Width::B2,
+                    Code::Clzerod => Width::B4,
+                    _ => Width::B8,
+                };
+                let segment = match instr.segment_prefix() {
+                    Register::None => seg::DS,
+                    reg => reg.number(),
+                };
+                let line = self.reg(gpr::AX, width) & !63;
+                for offset in (0..64).step_by(8) {
+                    let at = self.linear(segment, line + offset);
+                    self.write_linear(env, at, Width::B8, 0)?;
+                }
             }
             M::Rdtscp => {
                 let value = env.rdtsc();
@@ -2819,24 +2935,15 @@ impl Cpu {
             }
             M::Addps | M::Subps | M::Mulps | M::Divps => {
                 let dst = instr.op0_register().number();
-                let a = self.xmm[dst];
-                let b = self.read_xmm(env, instr, 1)?;
-                let mut out = 0u128;
-                for i in 0..4 {
-                    let x = f32::from_bits((a >> (i * 32)) as u32);
-                    let y = f32::from_bits((b >> (i * 32)) as u32);
-                    let res = match instr.mnemonic() {
-                        M::Addps => x + y,
-                        M::Subps => x - y,
-                        M::Mulps => x * y,
-                        M::Divps => x / y,
-                        _ => unreachable!(),
-                    };
-                    out |= u128::from(res.to_bits()) << (i * 32);
-                }
-                self.xmm[dst] = out;
+                let op = sse_op_f32(instr.mnemonic());
+                let (x, y) = (
+                    simd::f32_lanes(self.xmm[dst]),
+                    simd::f32_lanes(self.read_xmm(env, instr, 1)?),
+                );
+                self.xmm[dst] =
+                    simd::from_f32_lanes(core::array::from_fn(|i| simd::sse_f32(x[i], y[i], op)));
             }
-            _ => return unimplemented("no semantics"),
+            _ => return self.execute_vector(env, instr),
         }
         Ok(())
     }

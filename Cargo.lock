@@ -121,6 +121,7 @@ dependencies = [
  "femu-arm",
  "femu-bus",
  "femu-core",
+ "femu-net",
  "femu-pci",
  "femu-spi",
  "miniz_oxide",

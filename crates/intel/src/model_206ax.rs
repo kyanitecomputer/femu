@@ -13,8 +13,9 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x0, 0),
         [0x0000_000d, 0x756e_6547, 0x6c65_746e, 0x4965_6e69],
     ),
-    // Leaf 1: 16 addressable logical processor IDs, SSE4.2/AVX/AES/x2APIC/SMX/VMX.
-    ((0x1, 0), [SIGNATURE, 0x0110_0800, 0x1fba_e3ff, 0xbfeb_fbff]),
+    // Leaf 1: 16 addressable logical processor IDs, SSE4.2/AES/PCLMULQDQ/x2APIC.
+    // AVX, SMX and VMX are clear: the interpreter has none of their instructions.
+    ((0x1, 0), [SIGNATURE, 0x0110_0800, 0x0fba_e39f, 0xbfeb_fbff]),
     (
         (0x2, 0),
         [0x7603_5a01, 0x00f0_b2ff, 0x0000_0000, 0x00ca_0000],
@@ -66,17 +67,15 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0xb, 2),
         [0x0000_0000, 0x0000_0000, 0x0000_0002, 0x0000_0000],
     ),
+    // Leaf 0xd.0..1: XSAVE of x87 and SSE state, 576 bytes. The interpreter has
+    // no AVX, so there is no YMM component.
     (
         (0xd, 0),
-        [0x0000_0007, 0x0000_0340, 0x0000_0340, 0x0000_0000],
+        [0x0000_0003, 0x0000_0240, 0x0000_0240, 0x0000_0000],
     ),
     (
         (0xd, 1),
         [0x0000_0001, 0x0000_0000, 0x0000_0000, 0x0000_0000],
-    ),
-    (
-        (0xd, 2),
-        [0x0000_0100, 0x0000_0240, 0x0000_0000, 0x0000_0000],
     ),
     ((0x8000_0000, 0), [0x8000_0008, 0, 0, 0]),
     // LAHF, SYSCALL, NX, RDTSCP, Intel 64.

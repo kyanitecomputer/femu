@@ -13,7 +13,8 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x0, 0),
         [0x0000_000a, 0x756e_6547, 0x6c65_746e, 0x4965_6e69],
     ),
-    ((0x1, 0), [SIGNATURE, 0x0002_0800, 0x0000_c1a9, 0xbfe9_fbff]),
+    // Leaf 1: VMX (ECX bit 5) clear; the interpreter has no VMX instructions.
+    ((0x1, 0), [SIGNATURE, 0x0002_0800, 0x0000_c189, 0xbfe9_fbff]),
     (
         (0x2, 0),
         [0x02b3_b001, 0x0000_00f0, 0x0000_0000, 0x2c04_307d],

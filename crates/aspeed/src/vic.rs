@@ -3,6 +3,8 @@
 use femu_bus::{Device, Line, Width};
 
 /// AST2500 VIC IRQ numbers.
+pub const IRQ_MAC1: u32 = 2;
+pub const IRQ_MAC2: u32 = 3;
 pub const IRQ_LPC: u32 = 8;
 pub const IRQ_UART1: u32 = 9;
 pub const IRQ_UART5: u32 = 10;

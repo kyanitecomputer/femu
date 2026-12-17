@@ -9,8 +9,9 @@ const CPUID: &[((u32, u32), [u32; 4])] = &[
         (0x0, 0),
         [0x0000_000a, 0x756e_6547, 0x6c65_746e, 0x4965_6e69],
     ),
-    // Leaf 1: signature 06FBh, 2 logical processors, SSE3/SSSE3/VMX/EST/TM2
-    ((0x1, 0), [SIGNATURE, 0x0002_0800, 0x0000_e3bd, 0xbfeb_fbff]),
+    // Leaf 1: signature 06FBh, 2 logical processors, SSE3/SSSE3/EST/TM2. VMX
+    // (ECX bit 5) clear; the interpreter has no VMX instructions.
+    ((0x1, 0), [SIGNATURE, 0x0002_0800, 0x0000_e39d, 0xbfeb_fbff]),
     (
         (0x2, 0),
         [0x05b0_b101, 0x0056_57f0, 0x0000_0000, 0x2cb4_3049],

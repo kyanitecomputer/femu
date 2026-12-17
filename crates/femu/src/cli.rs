@@ -78,6 +78,9 @@ options:
   --bmc-save <file>        save AST2500 BMC state snapshot after the run
   --bmc-load <file>        restore AST2500 BMC state snapshot before running
   --bmc-eeprom <bus>:<hex>=<file>  attach a 24Cxx EEPROM on AST2500 I2C <bus> at 7-bit <hex>
+  --bmc-net <dhcp|loopback|none>
+                           what AST2500 MAC2 (RTL8211E) is cabled to: an in-process DHCP
+                           server (default), a loopback wire, or an unplugged cable
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -454,6 +457,18 @@ pub enum CliAction {
     Run(Box<Options>),
 }
 
+/// What the AST2500 BMC's MAC2 is cabled to (`--bmc-net`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BmcNet {
+    /// In-process ARP + DHCP server answering with a fixed lease.
+    #[default]
+    Dhcp,
+    /// Every transmitted frame comes straight back.
+    Loopback,
+    /// No cable: the PHY reports link down.
+    None,
+}
+
 /// AST2500 BMC configuration for `--machine ast2500` or `--machine mj11 --bmc-flash`.
 #[derive(Debug, Default)]
 pub struct BmcOptions {
@@ -471,6 +486,8 @@ pub struct BmcOptions {
     pub load: Option<PathBuf>,
     /// Optional 24Cxx EEPROMs attached to AST2500 I2C buses `(bus, addr_7bit, path)`.
     pub eeproms: Vec<(usize, u8, PathBuf)>,
+    /// What MAC2 is cabled to; `None` when `--bmc-net` was not given.
+    pub net: Option<BmcNet>,
 }
 
 impl BmcOptions {
@@ -482,6 +499,7 @@ impl BmcOptions {
             || self.save.is_some()
             || self.load.is_some()
             || !self.eeproms.is_empty()
+            || self.net.is_some()
     }
 }
 
@@ -886,6 +904,18 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--bmc-wait-serial" => bmc.wait_serial = Some(value()?),
             "--bmc-save" => bmc.save = Some(PathBuf::from(value()?)),
             "--bmc-load" => bmc.load = Some(PathBuf::from(value()?)),
+            "--bmc-net" => {
+                bmc.net = Some(match value()?.as_str() {
+                    "dhcp" => BmcNet::Dhcp,
+                    "loopback" => BmcNet::Loopback,
+                    "none" => BmcNet::None,
+                    other => {
+                        return Err(format!(
+                            "unknown --bmc-net {other} (expected dhcp, loopback or none)"
+                        ));
+                    }
+                });
+            }
             "--bmc-eeprom" => {
                 let raw = value()?;
                 let (loc, path) = raw
@@ -1303,5 +1333,19 @@ mod tests {
             Some(PathBuf::from("card.img"))
         );
         assert!(parse_err(&["--machine", "s8040", "--sd", "card.img", "rom.bin"]).contains("--sd"));
+    }
+
+    #[test]
+    fn bmc_net_defaults_to_dhcp_and_needs_a_bmc() {
+        let opts = parse_ok(&["--machine", "ast2500", "bmc.bin"]);
+        assert_eq!(opts.bmc.net, None);
+        let opts = parse_ok(&["--machine", "ast2500", "--bmc-net", "loopback", "bmc.bin"]);
+        assert_eq!(opts.bmc.net, Some(BmcNet::Loopback));
+        assert!(
+            parse_err(&["--machine", "ast2500", "--bmc-net", "tap", "bmc.bin"]).contains("tap")
+        );
+        assert!(
+            parse_err(&["--machine", "x220", "--bmc-net", "none", "rom.bin"]).contains("--bmc")
+        );
     }
 }

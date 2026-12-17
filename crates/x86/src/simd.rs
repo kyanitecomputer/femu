@@ -523,6 +523,308 @@ pub(crate) fn packed_cmp_64(a: u64, b: u64, lane_bytes: usize, greater: bool) ->
     packed_cmp_128(u128::from(a), u128::from(b), lane_bytes, greater) as u64
 }
 
+/// Lane `i` of `v`, `size` bytes wide, zero-extended.
+fn lane(v: u128, size: usize, i: usize) -> u64 {
+    (v >> (i * size * 8)) as u64 & (u64::MAX >> (64 - size * 8))
+}
+
+/// Lane `i` of `v`, `size` bytes wide, sign-extended.
+fn signed_lane(v: u128, size: usize, i: usize) -> i64 {
+    let shift = 64 - size * 8;
+    ((lane(v, size, i) << shift) as i64) >> shift
+}
+
+/// Packs `lanes` of `size` bytes into a vector, lane 0 lowest.
+fn from_lanes(size: usize, lanes: impl IntoIterator<Item = u64>) -> u128 {
+    let mask = u128::from(u64::MAX >> (64 - size * 8));
+    lanes
+        .into_iter()
+        .enumerate()
+        .fold(0, |v, (i, x)| v | (u128::from(x) & mask) << (i * size * 8))
+}
+
+/// Applies `f` to each pair of `size`-byte lanes of the `bytes`-wide operands.
+fn map2(a: u128, b: u128, size: usize, bytes: usize, f: impl Fn(u128, u128, usize) -> u64) -> u128 {
+    from_lanes(size, (0..bytes / size).map(|i| f(a, b, i)))
+}
+
+fn saturate(v: i64, size: usize, signed: bool) -> u64 {
+    let bits = size * 8;
+    let (lo, hi) = if signed {
+        (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+    } else {
+        (0, (1i64 << bits) - 1)
+    };
+    v.clamp(lo, hi) as u64
+}
+
+/// `PABSB`/`PABSW`/`PABSD`.
+pub(crate) fn pabs(v: u128, size: usize, bytes: usize) -> u128 {
+    map2(v, 0, size, bytes, |v, _, i| {
+        signed_lane(v, size, i).unsigned_abs()
+    })
+}
+
+/// `PSIGNB`/`PSIGNW`/`PSIGND`: `a` negated, zeroed or kept by the sign of `b`.
+pub(crate) fn psign(a: u128, b: u128, size: usize, bytes: usize) -> u128 {
+    map2(a, b, size, bytes, |a, b, i| {
+        let x = signed_lane(a, size, i);
+        match signed_lane(b, size, i).signum() {
+            -1 => x.wrapping_neg() as u64,
+            0 => 0,
+            _ => x as u64,
+        }
+    })
+}
+
+/// `PHADDW`/`PHADDD`/`PHADDSW`/`PHSUBW`/`PHSUBD`/`PHSUBSW`: adjacent lane
+/// pairs of `a`, then of `b`.
+pub(crate) fn phadd(a: u128, b: u128, size: usize, bytes: usize, sub: bool, sat: bool) -> u128 {
+    let half = bytes / size / 2;
+    from_lanes(
+        size,
+        (0..2 * half).map(|i| {
+            let (v, j) = if i < half {
+                (a, 2 * i)
+            } else {
+                (b, 2 * (i - half))
+            };
+            let (x, y) = (signed_lane(v, size, j), signed_lane(v, size, j + 1));
+            let r = if sub { x - y } else { x + y };
+            if sat {
+                saturate(r, size, true)
+            } else {
+                r as u64
+            }
+        }),
+    )
+}
+
+/// `PMADDUBSW`: unsigned bytes of `a` times signed bytes of `b`, adjacent
+/// products added with signed saturation.
+pub(crate) fn pmaddubsw(a: u128, b: u128, bytes: usize) -> u128 {
+    map2(a, b, 2, bytes, |a, b, i| {
+        let p = |j| lane(a, 1, j) as i64 * signed_lane(b, 1, j);
+        saturate(p(2 * i) + p(2 * i + 1), 2, true)
+    })
+}
+
+/// `PMULHRSW`: rounded high half of the signed 16-bit products, scaled by 2.
+pub(crate) fn pmulhrsw(a: u128, b: u128, bytes: usize) -> u128 {
+    map2(a, b, 2, bytes, |a, b, i| {
+        ((((signed_lane(a, 2, i) * signed_lane(b, 2, i)) >> 14) + 1) >> 1) as u64
+    })
+}
+
+/// `PSHUFB` on `bytes`-wide operands: an index wraps at the operand width.
+pub(crate) fn pshufb_n(a: u128, ctrl: u128, bytes: usize) -> u128 {
+    map2(a, ctrl, 1, bytes, |a, ctrl, i| {
+        let c = lane(ctrl, 1, i);
+        if c & 0x80 != 0 {
+            0
+        } else {
+            lane(a, 1, c as usize & (bytes - 1))
+        }
+    })
+}
+
+/// `PUNPCKL*`/`PUNPCKH*` on `bytes`-wide operands: lanes of the low or high
+/// half of `a` and `b`, interleaved.
+pub(crate) fn punpck(a: u128, b: u128, size: usize, bytes: usize, high: bool) -> u128 {
+    let first = if high { bytes / size / 2 } else { 0 };
+    map2(a, b, size, bytes, |a, b, i| {
+        lane(if i % 2 == 0 { a } else { b }, size, first + i / 2)
+    })
+}
+
+/// `PMINSB` through `PMAXUD`.
+pub(crate) fn pminmax(a: u128, b: u128, size: usize, signed: bool, max: bool) -> u128 {
+    map2(a, b, size, 16, |a, b, i| {
+        let pick_a = if signed {
+            (signed_lane(a, size, i) > signed_lane(b, size, i)) == max
+        } else {
+            (lane(a, size, i) > lane(b, size, i)) == max
+        };
+        lane(if pick_a { a } else { b }, size, i)
+    })
+}
+
+/// `PMOVSX*`/`PMOVZX*`: the low lanes of `v` widened from `from` to `to` bytes.
+pub(crate) fn pmovx(v: u128, from: usize, to: usize, signed: bool) -> u128 {
+    from_lanes(
+        to,
+        (0..16 / to).map(|i| {
+            if signed {
+                signed_lane(v, from, i) as u64
+            } else {
+                lane(v, from, i)
+            }
+        }),
+    )
+}
+
+/// `PACKUSDW`: signed dwords of `a` then `b`, unsigned-saturated to words.
+pub(crate) fn packusdw(a: u128, b: u128) -> u128 {
+    from_lanes(
+        2,
+        (0..8).map(|i| {
+            let v = if i < 4 { a } else { b };
+            saturate(signed_lane(v, 4, i % 4), 2, false)
+        }),
+    )
+}
+
+/// `PMULDQ`: signed products of dwords 0 and 2.
+pub(crate) fn pmuldq(a: u128, b: u128) -> u128 {
+    from_lanes(
+        8,
+        [0, 2].map(|i| (signed_lane(a, 4, i) * signed_lane(b, 4, i)) as u64),
+    )
+}
+
+/// `PHMINPOSUW`: the smallest unsigned word and its index.
+pub(crate) fn phminposuw(v: u128) -> u128 {
+    let (index, min) = (0..8)
+        .map(|i| (i, lane(v, 2, i)))
+        .min_by_key(|&(i, w)| (w, i))
+        .unwrap();
+    u128::from(min) | (index as u128) << 16
+}
+
+/// `MPSADBW`: eight sums of absolute differences between a sliding 4-byte
+/// window of `a` and a fixed 4-byte block of `b`, selected by `imm8`.
+pub(crate) fn mpsadbw(a: u128, b: u128, imm8: u8) -> u128 {
+    let a_off = usize::from(imm8 >> 2 & 1) * 4;
+    let b_off = usize::from(imm8 & 3) * 4;
+    from_lanes(
+        2,
+        (0..8).map(|i| {
+            (0..4)
+                .map(|j| lane(a, 1, a_off + i + j).abs_diff(lane(b, 1, b_off + j)))
+                .sum()
+        }),
+    )
+}
+
+/// Lanes of `b` where `select(i)`, of `a` elsewhere.
+pub(crate) fn blend(a: u128, b: u128, size: usize, select: impl Fn(usize) -> bool) -> u128 {
+    map2(a, b, size, 16, |a, b, i| {
+        lane(if select(i) { b } else { a }, size, i)
+    })
+}
+
+/// Whether the top bit of lane `i` of `mask` is set (BLENDV's selector).
+pub(crate) fn lane_sign(mask: u128, size: usize, i: usize) -> bool {
+    signed_lane(mask, size, i) < 0
+}
+
+/// The x86 "QNaN floating-point indefinite" an invalid operation returns.
+const F32_INDEFINITE: u32 = 0xffc0_0000;
+const F64_INDEFINITE: u64 = 0xfff8_0000_0000_0000;
+
+/// An SSE single-precision operation: a NaN operand propagates quieted, the
+/// first one first; an invalid operation gives the default NaN.
+pub(crate) fn sse_f32(a: u32, b: u32, op: impl Fn(f32, f32) -> f32) -> u32 {
+    let (x, y) = (f32::from_bits(a), f32::from_bits(b));
+    if x.is_nan() {
+        a | 0x0040_0000
+    } else if y.is_nan() {
+        b | 0x0040_0000
+    } else {
+        let r = op(x, y);
+        if r.is_nan() {
+            F32_INDEFINITE
+        } else {
+            r.to_bits()
+        }
+    }
+}
+
+/// The double-precision counterpart of [`sse_f32`].
+pub(crate) fn sse_f64(a: u64, b: u64, op: impl Fn(f64, f64) -> f64) -> u64 {
+    let (x, y) = (f64::from_bits(a), f64::from_bits(b));
+    if x.is_nan() {
+        a | 0x0008_0000_0000_0000
+    } else if y.is_nan() {
+        b | 0x0008_0000_0000_0000
+    } else {
+        let r = op(x, y);
+        if r.is_nan() {
+            F64_INDEFINITE
+        } else {
+            r.to_bits()
+        }
+    }
+}
+
+/// Single-precision lanes of `v`, as bits.
+pub(crate) fn f32_lanes(v: u128) -> [u32; 4] {
+    dwords(v)
+}
+
+pub(crate) fn from_f32_lanes(lanes: [u32; 4]) -> u128 {
+    from_dwords(lanes)
+}
+
+/// Double-precision lanes of `v`, as bits.
+pub(crate) fn f64_lanes(v: u128) -> [u64; 2] {
+    [v as u64, (v >> 64) as u64]
+}
+
+pub(crate) fn from_f64_lanes(lanes: [u64; 2]) -> u128 {
+    u128::from(lanes[0]) | u128::from(lanes[1]) << 64
+}
+
+/// `ROUNDPS`/`ROUNDSS` on one lane: a NaN comes back quieted.
+pub(crate) fn round_f32_bits(v: u32, rc: u8) -> u32 {
+    let x = f32::from_bits(v);
+    if x.is_nan() {
+        v | 0x0040_0000
+    } else {
+        round_f32_mode(x, rc).to_bits()
+    }
+}
+
+/// `ROUNDPD`/`ROUNDSD` on one lane: a NaN comes back quieted.
+pub(crate) fn round_f64_bits(v: u64, rc: u8) -> u64 {
+    let x = f64::from_bits(v);
+    if x.is_nan() {
+        v | 0x0008_0000_0000_0000
+    } else {
+        round_f64_mode(x, rc).to_bits()
+    }
+}
+
+/// `EXTRQ`: `len` bits (0 means 64) of the low quadword from bit `index`,
+/// zero-extended. AMD leaves bits 127:64 undefined; Zen clears them.
+pub(crate) fn extrq(v: u128, len: u8, index: u8) -> u128 {
+    let len = match len & 63 {
+        0 => 64,
+        n => u32::from(n),
+    };
+    let field = (v as u64) >> (index & 63);
+    u128::from(if len == 64 {
+        field
+    } else {
+        field & ((1 << len) - 1)
+    })
+}
+
+/// `INSERTQ`: the low `len` bits (0 means 64) of `src` into the low
+/// quadword of `dst` at bit `index`. Bits 127:64 as for [`extrq`].
+pub(crate) fn insertq(dst: u128, src: u128, len: u8, index: u8) -> u128 {
+    let len = match len & 63 {
+        0 => 64,
+        n => u32::from(n),
+    };
+    let mask = if len == 64 {
+        u64::MAX
+    } else {
+        (1u64 << len) - 1
+    } << (index & 63);
+    u128::from((dst as u64 & !mask) | ((src as u64) << (index & 63) & mask))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -487,25 +487,18 @@ pub fn build_am4_apob(
     mem_cfg[0xa4] = 1; // channel 0 populated (entry+0xd4 != 0)
     push_entry(&mut out, GROUP_MEMORY, 2, 0, &mem_cfg);
 
+    // Fill CCX 0 first so physical core `ccx * cores_per_ccx + slot` matches the
+    // contiguous SMN core-disable fuse and APIC IDs in `am4.rs`.
     let core_count = cores.clamp(1, cpu.max_cores());
-    let two_ccx_counts = |n: usize| -> [usize; 2] {
-        if n <= 1 {
-            [n, 0]
-        } else {
-            [n.div_ceil(2), n / 2]
-        }
+    let per_ccx = {
+        let ccx0 = core_count.min(cpu.cores_per_ccx());
+        [ccx0, core_count - ccx0]
     };
 
     match cpu {
         Am4Cpu::Summit | Am4Cpu::Pinnacle | Am4Cpu::Raven | Am4Cpu::Picasso => {
             // Group 3 / Type 1: ZP/RV complex map (2 complexes × 0x0d bytes:
             // phys_complex + 4 × { phys_core, thread0_en, thread1_en }).
-            // Raven/Picasso have a single 4-core CCX; Summit/Pinnacle split symmetrically
-            // across 2 CCXs (e.g. 6 cores -> 3+3, 4 cores -> 2+2).
-            let per_ccx = match cpu {
-                Am4Cpu::Raven | Am4Cpu::Picasso => [core_count, 0],
-                _ => two_ccx_counts(core_count),
-            };
             let mut map = Vec::with_capacity(2 * 0x0d);
             for (ccx, &ccx_cores) in per_ccx.iter().enumerate() {
                 if ccx_cores > 0 {
@@ -526,14 +519,7 @@ pub fn build_am4_apob(
         Am4Cpu::Matisse | Am4Cpu::Vermeer | Am4Cpu::Renoir | Am4Cpu::Cezanne => {
             // Group 3 / Type 3: SSP/RN CCD map (8 CCDs × 2 CCXs × 8 core slots = 0x198 bytes).
             // SmuV11/SmuV12 GetCoreTopologyOnDie always strides by 0x19 bytes/CCX (1 + 8*3).
-            // Zen 2 (Matisse/Renoir) splits symmetrically across 2 CCXs (up to 4 cores/CCX);
-            // Zen 3 (Vermeer/Cezanne) places all cores in CCX 0 (up to 8 cores/CCX).
             const SLOTS_PER_CCX: usize = 8;
-            let per_ccx = match cpu {
-                Am4Cpu::Matisse | Am4Cpu::Renoir => two_ccx_counts(core_count),
-                Am4Cpu::Vermeer | Am4Cpu::Cezanne => [core_count, 0],
-                _ => unreachable!(),
-            };
             let mut map = Vec::with_capacity(8 * (1 + 2 * (1 + SLOTS_PER_CCX * 3)));
             for ccd in 0..8u8 {
                 let on = ccd == 0;

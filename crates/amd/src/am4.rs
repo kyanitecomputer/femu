@@ -35,8 +35,8 @@ use crate::apob::{self, HoleType, MemoryHole};
 use crate::fabric::{CoreCount, HostBridge, IommuPci, PspBarMmio, SmnNode};
 use crate::fch::{
     AcpiPmTimer, AmdSmbus, AmdTpm, ApmPort, Cf9Reset, FchEspiMmio, FchSmiStatusMmio, FchUarts,
-    FlashMmapView, PciIntr, Port61, PostPort, SharedFchMmio, SharedFchMmioView, SharedPmioPort,
-    SwSmiState,
+    FlashMmapView, PciIntr, Port61, PostPort, SerialIrq, SharedFchMmio, SharedFchMmioView,
+    SharedPmioPort, SwSmiState,
 };
 use crate::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio};
 use crate::iommu::{AmdIommu, IommuTranslator};
@@ -266,8 +266,9 @@ fn cpuid_am4(cpu: Am4Cpu, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u3
         0x1 => [
             sig,
             (apic_id << 24) | ((per_socket & 0xff) << 16) | 0x0000_0800,
-            // Clear unemulated AVX/FMA/F16C/PCLMULQDQ/OSXSAVE/AES-NI/SSE4.2; keep x2APIC clear on AM4 xAPIC mode.
-            0x44c8_2209,
+            // Clear AVX/FMA/F16C, which the interpreter does not implement;
+            // keep x2APIC clear on AM4 xAPIC mode.
+            0x46d8_220b,
             0x178b_fbff,
         ],
         0x5 => [0x0000_0040, 0x0000_0040, 0x0000_0003, 0x0000_0011],
@@ -285,8 +286,8 @@ fn cpuid_am4(cpu: Am4Cpu, leaf: u32, subleaf: u32, topology: CpuTopology) -> [u3
             _ => [0; 4],
         },
         0x8000_0000 => [0x8000_0021, 0x6874_7541, 0x444d_4163, 0x6974_6e65],
-        // EBX[31:28] = 2 (Socket AM4)!
-        0x8000_0001 => [sig, 0x2000_0000, 0x35c2_33ff, 0x2fd3_fbff],
+        // EBX[31:28] = 2 (Socket AM4)! SVM and SKINIT (ECX bits 2, 12) clear.
+        0x8000_0001 => [sig, 0x2000_0000, 0x35c2_23fb, 0x2fd3_fbff],
         0x8000_0002 => [
             brand_word(brand, 0),
             brand_word(brand, 1),
@@ -1066,6 +1067,22 @@ impl Am4Config {
     }
 }
 
+/// `Am4`'s handle on the SMN state it shares with `HostBridge`, `IommuPci` and
+/// `PspBarMmio`. Access goes through closures so no `RefCell` guard outlives
+/// one call; an `if let` on a held `borrow()` panicked when its body called
+/// `borrow_mut()`.
+struct SmnCell(Rc<RefCell<Am4Smn>>);
+
+impl SmnCell {
+    fn read<R>(&self, f: impl FnOnce(&Am4Smn) -> R) -> R {
+        f(&self.0.borrow())
+    }
+
+    fn update<R>(&self, f: impl FnOnce(&mut Am4Smn) -> R) -> R {
+        f(&mut self.0.borrow_mut())
+    }
+}
+
 /// AMD AM4 desktop SoC (CPU, DF, NBIO, FCH, IOMMU, internal Bus A).
 /// Board-specific devices (Super I/O, HWM, discrete Promontory chipset, DIMM
 /// SPDs, NVMe) are attached by the board layer via `io`, `mmio`,
@@ -1077,7 +1094,7 @@ pub struct Am4 {
     flash_mmap: FlashMmapView,
     pub spi: AmdSpi100Controller,
     pub boot: PspBootImage,
-    smn: Rc<RefCell<Am4Smn>>,
+    smn: SmnCell,
     pub host_bridge: HostBridge<Am4Smn>,
     pub iommu_pci: IommuPci<Am4Smn>,
     df_views: [Am4DfView; 8],
@@ -1098,6 +1115,7 @@ pub struct Am4 {
     isa_irqs: [Line; 16],
     irq_pit: Line,
     irq_kbc: Line,
+    /// COM1's interrupt. [`Chipset::tick`] carries it to ISA IRQ 4.
     irq_com1: Line,
     pub kbc: I8042,
     pub gpio: AmdGpio,
@@ -1306,7 +1324,7 @@ impl Am4 {
         nbio_ioapic.set_id(24);
         let irq_pit = isa_irqs[0].clone();
         let irq_kbc = isa_irqs[1].clone();
-        let irq_com1 = isa_irqs[4].clone();
+        let irq_com1 = Line::new();
         let pit = Pit::new(clock.clone(), irq_pit.clone());
         let com1 = Uart::new(console).with_interrupt(irq_com1.clone());
         let fch_uarts = FchUarts::new(Box::new(std::io::sink()));
@@ -1345,7 +1363,7 @@ impl Am4 {
             flash_mmap,
             spi,
             boot,
-            smn,
+            smn: SmnCell(smn),
             host_bridge,
             iommu_pci,
             df_views,
@@ -1482,7 +1500,7 @@ impl Am4 {
     }
 
     fn process_psp_cmd(&mut self) {
-        let pending = self.smn.borrow_mut().pending_psp_cmd.take();
+        let pending = self.smn.update(|smn| smn.pending_psp_cmd.take());
         if let Some((cmd, buf_addr)) = pending {
             let ram_len = self.ram.len() as u64;
             let valid_hdr =
@@ -1511,7 +1529,7 @@ impl Am4 {
                 }
                 _ => {}
             }
-            self.smn.borrow_mut().c2p_cmd = MP0_C2P_READY;
+            self.smn.update(|smn| smn.c2p_cmd = MP0_C2P_READY);
         }
     }
 
@@ -1624,7 +1642,7 @@ impl Chipset for Am4 {
         }
 
         // 4. PSP BAR MMIO (if programmed and enabled)
-        if let Some(psp_bar) = self.smn.borrow().psp_bar_base()
+        if let Some(psp_bar) = self.smn.read(Am4Smn::psp_bar_base)
             && (psp_bar..psp_bar + 0x10_0000).contains(&addr)
         {
             return Some(Hit::new(
@@ -1638,10 +1656,10 @@ impl Chipset for Am4 {
         if (0xfec0_0000..0xfec0_1000).contains(&addr) {
             return Some(Hit::new(&mut self.ioapic, addr - 0xfec0_0000, "ioapic"));
         }
-        if let Some(nbio_ioapic_base) = self.smn.borrow().ioapic_bar_base()
+        if let Some(nbio_ioapic_base) = self.smn.read(Am4Smn::ioapic_bar_base)
             && (nbio_ioapic_base..nbio_ioapic_base + 0x1000).contains(&addr)
         {
-            if let Some(id) = self.smn.borrow_mut().take_nbio_ioapic_id() {
+            if let Some(id) = self.smn.update(Am4Smn::take_nbio_ioapic_id) {
                 self.nbio_ioapic.set_id(id);
             }
             return Some(Hit::new(
@@ -1852,7 +1870,7 @@ impl Chipset for Am4 {
         self.pci_intr
             .deliver_uarts(&self.fch_uarts, &mut self.ioapic, &self.isa_irqs);
         self.ioapic.set_level(1, self.irq_kbc.level());
-        self.ioapic.set_level(4, self.irq_com1.level());
+        SerialIrq::Irq4.deliver(&self.irq_com1, &mut self.ioapic, &self.isa_irqs);
         self.hpet
             .tick_with_legacy(&mut self.ioapic, Some(&self.irq_pit));
         self.spi.tick();
@@ -1864,7 +1882,7 @@ impl Chipset for Am4 {
         self.iommu.process_commands(&mut self.ram);
 
         let mut nbio_pins_active = 0u32;
-        let smn = self.smn.borrow();
+        let smn = &self.smn;
         let sblink_devfn = (self.sblink_bridge.device << 3) | self.sblink_bridge.function;
         let nvme_devfn = (self.nvme_bridge.device << 3) | self.nvme_bridge.function;
 
@@ -1872,14 +1890,14 @@ impl Chipset for Am4 {
         if let Some(ref mut pt) = self.promontory {
             let (pt_xhci_pin, pt_xhci_irq) = pt.xhci.tick(&mut self.ram);
             if pt_xhci_irq
-                && let Some(pin) = smn.nbio_bridge_irq_pin(sblink_devfn, pt_xhci_pin)
+                && let Some(pin) = smn.read(|s| s.nbio_bridge_irq_pin(sblink_devfn, pt_xhci_pin))
                 && pin < 32
             {
                 nbio_pins_active |= 1u32 << pin;
             }
             let (pt_sata_pin, pt_sata_irq) = pt.sata.tick(&mut self.ram);
             if pt_sata_irq
-                && let Some(pin) = smn.nbio_bridge_irq_pin(sblink_devfn, pt_sata_pin)
+                && let Some(pin) = smn.read(|s| s.nbio_bridge_irq_pin(sblink_devfn, pt_sata_pin))
                 && pin < 32
             {
                 nbio_pins_active |= 1u32 << pin;
@@ -1889,7 +1907,7 @@ impl Chipset for Am4 {
         let update_pci_intx = |header: &mut femu_pci::Header,
                                pending: bool,
                                bridge_devfn: u8,
-                               smn: &Am4Smn,
+                               smn: &SmnCell,
                                pins: &mut u32| {
             let cmd = header.command.get();
             let status = header.status.get();
@@ -1900,7 +1918,7 @@ impl Chipset for Am4 {
             });
             if pending && (cmd & CMD_INTX_DISABLE) == 0 {
                 let intx_pin = header.interrupt_pin.get().saturating_sub(1);
-                if let Some(pin) = smn.nbio_bridge_irq_pin(bridge_devfn, intx_pin)
+                if let Some(pin) = smn.read(|s| s.nbio_bridge_irq_pin(bridge_devfn, intx_pin))
                     && pin < 32
                 {
                     *pins |= 1u32 << pin;
@@ -1920,10 +1938,9 @@ impl Chipset for Am4 {
             &mut self.xhci.pci.header,
             xhci_int_pending,
             (8 << 3) | 1,
-            &smn,
+            smn,
             &mut nbio_pins_active,
         );
-        drop(smn);
 
         // NVMe behind nvme_bridge (DMA via IOMMU + INTx delivery).
         let nvme_bus = self.bridge_secondary_bus(self.nvme_bridge);
@@ -1936,12 +1953,11 @@ impl Chipset for Am4 {
                 nvme.process_dma(&mut self.ram, &xlat);
             }
             let nvme_int_pending = nvme.interrupt_pending();
-            let smn = self.smn.borrow();
             update_pci_intx(
                 &mut nvme.pci.header,
                 nvme_int_pending,
                 nvme_devfn,
-                &smn,
+                &self.smn,
                 &mut nbio_pins_active,
             );
         }
@@ -1971,13 +1987,15 @@ impl Chipset for Am4 {
     }
 
     fn take_trace_events(&mut self) -> Vec<String> {
-        let mut events = std::mem::take(&mut self.smn.borrow_mut().pending_events);
+        let mut events = self
+            .smn
+            .update(|smn| std::mem::take(&mut smn.pending_events));
         events.extend(self.spi.take_trace_events());
         events
     }
 
     fn drain_released_cores(&mut self, out: &mut Vec<usize>) {
-        out.append(&mut self.smn.borrow_mut().pending_aps);
+        self.smn.update(|smn| out.append(&mut smn.pending_aps));
     }
 
     fn interrupt_pending(&mut self) -> bool {
@@ -2075,6 +2093,64 @@ mod tests {
         clock.advance(16_000);
         let second = p61.read(0, Width::B1) & 0x10;
         assert_ne!(first, second);
+    }
+
+    /// The APOB CCX map and the SMN core-disable fuse must name the same physical
+    /// cores; AGESA hangs in AP bring-up when they disagree (Matisse 4 cores as 2+2).
+    #[test]
+    fn am4_apob_core_map_matches_core_disable_fuse() {
+        const ALL: [Am4Cpu; 8] = [
+            Am4Cpu::Summit,
+            Am4Cpu::Pinnacle,
+            Am4Cpu::Raven,
+            Am4Cpu::Picasso,
+            Am4Cpu::Matisse,
+            Am4Cpu::Renoir,
+            Am4Cpu::Vermeer,
+            Am4Cpu::Cezanne,
+        ];
+        for cpu in ALL {
+            // (fuse SMN address, shift of the 8-bit CoreDis field, physical cores per CCX)
+            let (fuse_addr, fuse_shift, cores_per_ccx) = match cpu {
+                Am4Cpu::Summit | Am4Cpu::Pinnacle => (0x0005_d25c, 0, 4),
+                Am4Cpu::Raven | Am4Cpu::Picasso => (0x0005_d254, 0, 4),
+                Am4Cpu::Matisse => (0x3008_1a38, 0, 4),
+                Am4Cpu::Vermeer => (0x3008_1a38, 0, 8),
+                Am4Cpu::Renoir => (0x0005_d3e8, 11, 4),
+                Am4Cpu::Cezanne => (0x0005_d448, 11, 8),
+            };
+            for cores in 1..=cpu.max_cores() {
+                let disabled = (Am4Smn::new(cpu, cores).read(fuse_addr) >> fuse_shift) & 0xff;
+                let fused_on = !disabled & ((1u32 << cpu.max_cores()) - 1);
+
+                let apob = apob::build_am4_apob(cpu, DEFAULT_TOM, &[], cores);
+                let mut off = 0x10;
+                let map = loop {
+                    let field = |at: usize| {
+                        u32::from_le_bytes(apob[off + at..off + at + 4].try_into().unwrap())
+                    };
+                    let size = field(12) as usize;
+                    if field(0) == apob::GROUP_CCX {
+                        break &apob[off + 0x30..off + size];
+                    }
+                    off += size;
+                };
+                // ZP/RV: 2 × {ccx, 4 × {core, t0, t1}}; SSP/RN: CCD 0 = {ccd, 2 × {ccx, 8 × {..}}}.
+                let (ccxs, slots) = match cpu {
+                    Am4Cpu::Summit | Am4Cpu::Pinnacle | Am4Cpu::Raven | Am4Cpu::Picasso => {
+                        (&map[..2 * 13], 4)
+                    }
+                    _ => (&map[1..1 + 2 * 25], 8),
+                };
+                let mut apob_on = 0u32;
+                for ccx in ccxs.chunks(1 + slots * 3) {
+                    for core in ccx[1..].chunks(3).filter(|c| c[0] != 0xff && c[1] == 1) {
+                        apob_on |= 1 << (u32::from(ccx[0]) * cores_per_ccx + u32::from(core[0]));
+                    }
+                }
+                assert_eq!(apob_on, fused_on, "{cpu:?} with {cores} cores");
+            }
+        }
     }
 
     #[test]
