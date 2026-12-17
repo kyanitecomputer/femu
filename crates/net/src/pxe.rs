@@ -1,5 +1,5 @@
-//! Minimal in-process PXE server (`WireBackend`) speaking ARP, DHCP, and TFTP
-//! so UEFI / firmware PXE boot paths can be validated end-to-end without host networking.
+//! Minimal in-process PXE server (`WireBackend`) speaking ARP, DHCP, TFTP and
+//! ICMP echo so UEFI / firmware PXE boot paths can be validated end-to-end without host networking.
 
 use std::collections::VecDeque;
 
@@ -7,6 +7,7 @@ use crate::wire::WireBackend;
 
 const ETH_TYPE_IPV4: u16 = 0x0800;
 const ETH_TYPE_ARP: u16 = 0x0806;
+const IP_PROTO_ICMP: u8 = 1;
 const IP_PROTO_UDP: u8 = 17;
 const DHCP_SERVER_PORT: u16 = 67;
 const DHCP_CLIENT_PORT: u16 = 68;
@@ -153,6 +154,50 @@ impl PxeWire {
         reply.extend_from_slice(&sender_mac);
         reply.extend_from_slice(&sender_ip);
         reply.resize(60, 0);
+        self.rx.push_back(reply);
+    }
+
+    /// Answers an ICMP echo request to the server address with the reply a
+    /// host would send: same identifier, sequence and data. Requests with a
+    /// bad checksum are dropped, as a host drops them.
+    fn handle_icmp_echo(&mut self, src_mac: [u8; 6], ip: &[u8], ihl: usize) {
+        let total = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+        if total < ihl + 8 || total > ip.len() || ip[16..20] != self.cfg.server_ip {
+            return;
+        }
+        if ipv4_checksum(&ip[..ihl]) != 0 {
+            return;
+        }
+        let icmp = &ip[ihl..total];
+        if icmp[0] != 8 || icmp[1] != 0 || ipv4_checksum(icmp) != 0 {
+            return;
+        }
+        let mut reply = Vec::with_capacity(14 + total);
+        reply.extend_from_slice(&src_mac);
+        reply.extend_from_slice(&self.cfg.server_mac);
+        reply.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        let ip_start = reply.len();
+        reply.push(0x45);
+        reply.push(0x00);
+        reply.extend_from_slice(&((20 + icmp.len()) as u16).to_be_bytes());
+        reply.extend_from_slice(&self.next_ip_id().to_be_bytes());
+        reply.extend_from_slice(&0x4000u16.to_be_bytes());
+        reply.push(64);
+        reply.push(IP_PROTO_ICMP);
+        reply.extend_from_slice(&0u16.to_be_bytes());
+        reply.extend_from_slice(&self.cfg.server_ip);
+        reply.extend_from_slice(&ip[12..16]);
+        let ip_csum = ipv4_checksum(&reply[ip_start..ip_start + 20]);
+        reply[ip_start + 10..ip_start + 12].copy_from_slice(&ip_csum.to_be_bytes());
+        let icmp_start = reply.len();
+        reply.extend_from_slice(icmp);
+        reply[icmp_start] = 0;
+        reply[icmp_start + 2..icmp_start + 4].copy_from_slice(&0u16.to_be_bytes());
+        let icmp_csum = ipv4_checksum(&reply[icmp_start..]);
+        reply[icmp_start + 2..icmp_start + 4].copy_from_slice(&icmp_csum.to_be_bytes());
+        if reply.len() < 60 {
+            reply.resize(60, 0);
+        }
         self.rx.push_back(reply);
     }
 
@@ -408,7 +453,14 @@ impl WireBackend for PxeWire {
                     return;
                 }
                 let ihl = usize::from(ip[0] & 0x0f) * 4;
-                if ihl < 20 || ip.len() < ihl + 8 || ip[9] != IP_PROTO_UDP {
+                if ihl < 20 || ip.len() < ihl + 8 {
+                    return;
+                }
+                if ip[9] == IP_PROTO_ICMP {
+                    self.handle_icmp_echo(src_mac, ip, ihl);
+                    return;
+                }
+                if ip[9] != IP_PROTO_UDP {
                     return;
                 }
                 let src_ip: [u8; 4] = ip[12..16].try_into().unwrap();
@@ -449,6 +501,74 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn echo_request(dst_ip: [u8; 4], corrupt: bool) -> Vec<u8> {
+        let mut icmp = vec![8u8, 0, 0, 0, 0x4a, 0x43, 0, 7];
+        icmp.extend((0..56u8).collect::<Vec<_>>());
+        let c = ipv4_checksum(&icmp);
+        icmp[2..4].copy_from_slice(&c.to_be_bytes());
+        if corrupt {
+            icmp[10] ^= 0xff;
+        }
+        let mut ip = vec![
+            0x45,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0x40,
+            0,
+            64,
+            IP_PROTO_ICMP,
+            0,
+            0,
+            10,
+            0,
+            2,
+            15,
+        ];
+        ip.extend_from_slice(&dst_ip);
+        let len = (ip.len() + icmp.len()) as u16;
+        ip[2..4].copy_from_slice(&len.to_be_bytes());
+        let c = ipv4_checksum(&ip);
+        ip[10..12].copy_from_slice(&c.to_be_bytes());
+        let mut eth = vec![0x52, 0x54, 0, 0x12, 0x34, 0x56, 0x02, 0, 0, 0, 0, 2];
+        eth.extend_from_slice(&ETH_TYPE_IPV4.to_be_bytes());
+        eth.extend(ip);
+        eth.extend(icmp);
+        eth
+    }
+
+    #[test]
+    fn pxe_wire_answers_icmp_echo_to_the_server_address() {
+        let mut wire = PxeWire::new(PxeConfig::new("x", vec![]));
+        let server_ip = wire.cfg.server_ip;
+        wire.on_tx(&echo_request(server_ip, false));
+        let reply = wire.poll_rx().expect("echo reply");
+        assert_eq!(&reply[0..6], &[0x02, 0, 0, 0, 0, 2]);
+        assert_eq!(&reply[6..12], &wire.cfg.server_mac);
+        let ip = &reply[14..];
+        assert_eq!(ip[9], IP_PROTO_ICMP);
+        assert_eq!(&ip[12..16], &server_ip);
+        assert_eq!(&ip[16..20], &[10, 0, 2, 15]);
+        assert_eq!(ipv4_checksum(&ip[..20]), 0);
+        let icmp = &ip[20..20 + 64];
+        assert_eq!(icmp[0], 0, "echo reply");
+        assert_eq!(&icmp[4..8], &[0x4a, 0x43, 0, 7], "identifier and sequence");
+        assert_eq!(&icmp[8..12], &[0, 1, 2, 3], "data");
+        assert_eq!(ipv4_checksum(icmp), 0);
+    }
+
+    #[test]
+    fn pxe_wire_ignores_icmp_echo_for_other_hosts_and_bad_checksums() {
+        let mut wire = PxeWire::new(PxeConfig::new("x", vec![]));
+        wire.on_tx(&echo_request([10, 0, 2, 99], false));
+        assert!(wire.poll_rx().is_none());
+        let server_ip = wire.cfg.server_ip;
+        wire.on_tx(&echo_request(server_ip, true));
+        assert!(wire.poll_rx().is_none());
+    }
 
     #[test]
     fn pxe_wire_handles_arp_dhcp_and_tftp_download() {
