@@ -14,6 +14,8 @@ use femu_net::{
 };
 use femu_spi::amd::AmdSpi100Config;
 
+use crate::cli::BmcNet;
+
 pub struct Mj11Options {
     pub cores: CoreCount,
     pub sockets: SocketCount,
@@ -84,4 +86,19 @@ pub fn chipset(
     };
     zp.attach_nic1(IntelGbE::new(cfg, wire));
     Ok(zp)
+}
+
+/// The cable on the AST2500 BMC's MAC2 for `--bmc-net`.
+///
+/// The DHCP wire answers ARP and DHCP like the host-side `--pxe` server, without a boot file.
+pub fn bmc_wire(net: BmcNet) -> Box<dyn WireBackend> {
+    match net {
+        BmcNet::Dhcp => Box::new(PxeWire::new(PxeConfig::new("", Vec::new()))),
+        BmcNet::Loopback => Box::new(LoopbackWire::new()),
+        BmcNet::None => {
+            let mut wire = LoopbackWire::new();
+            wire.set_link_up(false);
+            Box::new(wire)
+        }
+    }
 }

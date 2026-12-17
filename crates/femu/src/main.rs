@@ -39,6 +39,12 @@ use femu_pc::{Chipset, CpuModel, Machine, Trace};
 use femu_pci::Bdf;
 use femu_smbus::Eeprom;
 
+/// Cables the BMC's MAC2 as `--bmc-net` asks (an in-process DHCP server by default).
+fn attach_bmc_net(soc: &mut femu_aspeed::Ast2500, options: &Options) {
+    soc.mac2
+        .attach_wire(mj11::bmc_wire(options.bmc.net.unwrap_or_default()));
+}
+
 fn read_pxe_file(path: &Path, default_name: &str) -> Result<(String, Vec<u8>), Box<dyn Error>> {
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let name = path
@@ -554,6 +560,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 None,
                 None,
             );
+            attach_bmc_net(&mut soc, options);
             for (bus, addr, path) in &options.bmc.eeproms {
                 let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
                 soc.i2c.attach_eeprom(*bus, *addr, data);
@@ -625,6 +632,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     None,
                     None,
                 );
+                attach_bmc_net(&mut bmc_soc, options);
                 for (bus, addr, path) in &options.bmc.eeproms {
                     let data =
                         std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
