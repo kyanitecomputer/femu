@@ -419,6 +419,15 @@ impl Soc for Ast2500 {
     }
 
     fn tick(&mut self) {
+        if let Some(bytes) = self.sdmc.take_ecc_init() {
+            let init = self.sdmc.regs[0x7c / 4].to_le_bytes();
+            let dram = self.sdram.as_mut_slice();
+            let bytes = bytes.min(dram.len());
+            for (i, b) in dram[..bytes].iter_mut().enumerate() {
+                *b = init[i % 4];
+            }
+            self.sdmc.finish_ecc_init();
+        }
         self.irq_raw = None;
         self.timers.tick();
         self.wdt.tick();
@@ -460,13 +469,30 @@ impl Soc for Ast2500 {
     }
 
     fn reset(&mut self) {
+        // What a watchdog reset leaves alone: the SDRAM controller unless its
+        // reset mask or a full-chip reset takes it, and with it the DRAM
+        // contents and the handshake that tells the loader to skip training;
+        // the SCU's reset flags, which gain the flag of the watchdog.
+        let cause = self.wdt.take_cause();
+        let keep_sdram = cause.is_some_and(|c| !c.resets_sdram);
+        let flags = self.scu.regs[0x3c / 4];
+        let handshake = self.scu.regs[0x40 / 4];
+
         self.fmc_ctrl.reset();
         self.spi1_ctrl.reset();
         self.ahbc.reset();
         self.vic.reset();
         self.irq_raw = None;
-        self.sdmc.reset();
+        if !keep_sdram {
+            self.sdmc.reset();
+        }
         self.scu.reset();
+        if let Some(c) = cause {
+            self.scu.regs[0x3c / 4] = flags | 1 << (2 + c.channel);
+        }
+        if keep_sdram {
+            self.scu.regs[0x40 / 4] = handshake;
+        }
         self.gpio.reset();
         self.timers.reset();
         self.wdt.reset();
