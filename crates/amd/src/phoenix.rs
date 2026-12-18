@@ -38,7 +38,7 @@ use crate::iommu::{AmdIommu, IommuTranslator};
 use crate::psp_boot::PspBootImage;
 use crate::smn::{
     AmdSoc, IOMMU_CAP_HEADER_DEFAULT, IOMMU_CAP_MISC_DEFAULT, IOMMU_CAP_SMN_BASE, MpioTransferAsk,
-    Smn, psp_cmd_name,
+    PowerTable, Retrain, Smn, psp_cmd_name,
 };
 
 /// Default CXL Host Bridge Component Registers (CHBCR, 64 KiB) base on RB0.
@@ -241,6 +241,7 @@ fn msrs() -> Vec<MsrSpec> {
         MsrSpec::rw(0xc001_0062, 0),           // PSTATE_CTL
         MsrSpec::ro(0xc001_0063, 0),           // PSTATE_STAT
         MsrSpec::rw(0xc001_0064, 0x8000_0138_0000_08a0), // PSTATE_0 (En=1, DfsId=8, Fid=0xa0 -> 4000 MHz)
+        MsrSpec::rw(0xc001_0073, 0).with_mask(0xffff),   // CStateBaseAddr
         MsrSpec::rw(0xc001_0111, 0x0000_0000_0003_0000), // SMM_BASE
         MsrSpec::rw(0xc001_0112, 0),                     // SMM_TSEG_BASE
         MsrSpec::rw(0xc001_0113, 0),                     // SMM_TSEG_MASK
@@ -1180,8 +1181,10 @@ pub struct Phoenix {
     iommus: BTreeMap<u8, AmdIommu>,
     /// Primary IOMMU PCI function (`00:00.2`) aliasing capability offsets `0x40..0x54` to SMN.
     iommu0_pci: IommuPci,
-    /// Backing wrapper for PSP BAR MMIO (forwarded to `host_bridge.smn` on access).
-    psp_mmio_proxy: PspBarProxy,
+    psp_mmio_proxy: SmnWindow,
+    hfp_spi: SmnWindow,
+    /// Firmware defects seen at handoff, before the OS can change the registers.
+    handoff_gaps: std::collections::BTreeSet<String>,
     /// Shared event queue for board-attached devices (BMC KCS, PXE wire, etc.).
     pub extra_events: Rc<RefCell<Vec<String>>>,
 }
@@ -1246,17 +1249,18 @@ impl Device for IommuPci {
     }
 }
 
-/// Thin `Device` wrapper that forwards PSP BAR MMIO to `Smn` (`0x0380_0000 + off`).
-struct PspBarProxy {
-    smn: std::rc::Rc<std::cell::RefCell<Smn>>,
+/// MMIO aliases of the host bridge's SMN registers.
+struct SmnWindow {
+    smn: Rc<RefCell<Smn>>,
+    base: u32,
 }
 
-impl Device for PspBarProxy {
+impl Device for SmnWindow {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let mut smn = self.smn.borrow_mut();
         let aligned = (offset as u32) & !3;
         let shift = (offset & 3) * 8;
-        let val = smn.read(0x0380_0000 + aligned);
+        let val = smn.read(self.base + aligned);
         (u64::from(val) >> shift) & width.mask()
     }
 
@@ -1269,13 +1273,16 @@ impl Device for PspBarProxy {
         let cur = if width == Width::B4 {
             0
         } else {
-            smn.read(0x0380_0000 + aligned)
+            smn.read(self.base + aligned)
         };
-        smn.write(0x0380_0000 + aligned, (cur & !mask) | shifted);
+        smn.write(self.base + aligned, (cur & !mask) | shifted);
     }
 
     fn name(&self, offset: u64) -> Option<String> {
-        Some(format!("mp0[{:#010x}]", 0x0380_0000 + (offset & !3)))
+        Some(format!(
+            "smn[{:#010x}]",
+            u64::from(self.base) + (offset & !3)
+        ))
     }
 }
 
@@ -1812,7 +1819,15 @@ impl Phoenix {
             xhci,
             iommus,
             iommu0_pci,
-            psp_mmio_proxy: PspBarProxy { smn },
+            psp_mmio_proxy: SmnWindow {
+                smn: Rc::clone(&smn),
+                base: 0x0380_0000,
+            },
+            hfp_spi: SmnWindow {
+                smn,
+                base: crate::smn::HFP_SPI,
+            },
+            handoff_gaps: Default::default(),
             extra_events: Rc::new(RefCell::new(Vec::new())),
         }
     }
@@ -2001,6 +2016,111 @@ impl Phoenix {
         (base != 0).then_some(base)
     }
 
+    /// PMFW copies the table on transfer. The BIOS can reuse this buffer
+    /// immediately afterwards, including for the unrelated GPIO table.
+    fn transfer_power_table(&mut self, address: u64) {
+        let mut smn = self.host_bridge.smn.borrow_mut();
+        let ram = self.ram.as_mut_slice();
+        let table = usize::try_from(address)
+            .ok()
+            .and_then(|start| ram.get(start..))
+            .and_then(|bytes| bytes.get(..0x208));
+        let Some(table) = table.filter(|_| address != 0) else {
+            smn.smu_resp = 0xff;
+            smn.push_trace(format!("SMU PPTable invalid DRAM address {address:#x}"));
+            self.handoff_gaps.insert("SMU PPTable outside DRAM".into());
+            return;
+        };
+        let version = u32::from_le_bytes(table[..4].try_into().unwrap());
+        smn.smu_resp = 1;
+        if !matches!(version, 15 | 18) {
+            smn.push_trace(format!("SMU PPTable v{version} unmodelled"));
+            smn.power.table = PowerTable::Unmodelled;
+            smn.unmodelled_table("SMU.PPTable.layout");
+            return;
+        }
+        // SMU_PP_TABLE v15/v18: FCH_IOMUX_19 and FCH_IOMUX_20, one byte each.
+        let mux = [table[0x46], table[0x47]];
+        smn.power.table = PowerTable::Loaded { resume_mux: mux };
+        // Two measured DF policies. D18F5x300 is also visible at SMN
+        // 49005300, through the DF alias, not the SMN scratch registers.
+        let df = &table[0xdc..=0xe2];
+        match df {
+            [1, 1, 0, 0, 1, 1, 1] => self.host_bridge.smn_write(0x4900_5300, 0x3500),
+            [0, 0, 0, 0, 0, 0, 0] => self.host_bridge.smn_write(0x4900_5300, 0x3d00),
+            _ => smn.unmodelled_table("SMU.PPTable.DF_CSTATE"),
+        }
+        smn.push_trace(format!(
+            "SMU PPTable v{version} IOMUX[19:20]={mux:?} DF_CSTATE={df:?}"
+        ));
+    }
+
+    /// Check what PMFW would consume on the first S0i3 cycle. Do not
+    /// actually suspend a booting system.
+    fn check_resume(&mut self) {
+        let mut smn = self.host_bridge.smn.borrow_mut();
+        if !smn.power.s0i3_enabled() {
+            return;
+        }
+        let mut findings = Vec::new();
+        // amd_pmc log data lives inside the four-page tools allocation.
+        // STB spill-to-DRAM is optional and has a separate length in arg2.
+        for (name, buffer) in [
+            ("tools", smn.power.tools_dram.map(|addr| (addr, 0x4000))),
+            ("STB", smn.power.trace_dram),
+        ] {
+            if let Some((addr, size)) = buffer {
+                if addr == 0
+                    || size == 0
+                    || addr.saturating_add(u64::from(size)) > self.ram.len() as u64
+                {
+                    findings.push(format!(
+                        "SMU {name} buffer {addr:#x}+{size:#x} outside DRAM"
+                    ));
+                } else {
+                    smn.push_trace(format!("SMU {name} buffer {addr:#x}+{size:#x}"));
+                }
+            }
+        }
+        if smn.read(0x0141_0040) & 1 != 0 {
+            findings.push("S0i3 entry blocked: SMN 0x01410040[0] set".into());
+        }
+        if !smn.power.mmhub_save {
+            findings.push("S0i3 MMHUB restore missing: SMU 0x4e not sent (POST eef5000a)".into());
+        }
+        let active = [0xd13, 0xd14].map(|off| self.fch_mmio.read(off, Width::B1) as u8);
+        match smn.power.table {
+            PowerTable::Missing => findings.push("S0i3 missing SMU power table".into()),
+            PowerTable::Loaded { resume_mux } if active != resume_mux => findings.push(format!(
+                "S0i3 IOMUX[19:20] {active:?} would become {resume_mux:?} from PPTable +0x46"
+            )),
+            PowerTable::Loaded { .. } | PowerTable::Unmodelled => {}
+        }
+        // What gets repurposed or powered off during sleep is board policy.
+        // Expose the live routes, rather than assuming every board is Lotus.
+        for port in [0x62, 0x66] {
+            if self.io.lookup(port.into()).is_some() {
+                let windows = self.espi_mmio.io_windows(port, Width::B1);
+                smn.push_trace(format!("S0i3 EC port={port:#x} eSPI windows={windows:#x}"));
+            }
+        }
+        if let Some((&lane, &(_, policy))) = smn
+            .mpio_links
+            .iter()
+            .find(|(_, (port, _))| *port == self.nvme_bridge)
+        {
+            let retrain = policy == Retrain::Firmware;
+            smn.push_trace(format!(
+                "S0i3 NVMe {} lane={lane} retrain={retrain}",
+                self.nvme_bridge
+            ));
+        }
+        for finding in findings {
+            smn.push_trace(format!("FirmwareGap {finding}"));
+            self.handoff_gaps.insert(finding);
+        }
+    }
+
     fn process_psp_cmd(&mut self) {
         const MBOX_PSP_INVALID_PARAMETER: u32 = 1;
         let pending = self.host_bridge.smn.borrow().pending_psp_cmd;
@@ -2019,6 +2139,13 @@ impl Phoenix {
         } else {
             0
         };
+        // Some firmware stopped at SMM_LOCK to avoid a failing BootDone.
+        // Its timer route still has to work when Linux takes control.
+        let client = self.host_bridge.smn.borrow().soc() == AmdSoc::Phoenix;
+        if client && matches!(cmd, 0x06 | 0x6c) && !self.pci_intr.legacy_timer_routed() {
+            self.handoff_gaps
+                .insert("IRQ0: PciIntr Misc0 not set for IOAPIC pin 2".into());
+        }
         let detail = if status != 0 {
             "bad_buf".into()
         } else {
@@ -2036,7 +2163,19 @@ impl Phoenix {
                         String::new()
                     }
                 }
-                // MBOX_BIOS_CMD_FTPM_QUERY / BOOT_DONE / LOCK_DF_REG / SMM_LOCK
+                0x06 if client => {
+                    self.check_resume();
+                    if self.host_bridge.smn.borrow().hfp_reaches_rom() {
+                        // Real PSP reports 8072 and halts. Fail the command
+                        // rather than fabricating a successful handoff.
+                        status = MBOX_PSP_INVALID_PARAMETER;
+                        let reason = "PSP 8072: HFP SPI still has BIOS ROM access";
+                        self.handoff_gaps.insert(reason.into());
+                        reason.into()
+                    } else {
+                        String::new()
+                    }
+                }
                 0x05 | 0x06 | 0x1b | 0x6c => String::new(),
                 // MBOX_BIOS_CMD_HSTI_QUERY
                 0x14 => {
@@ -2396,10 +2535,21 @@ fn mpio_trace_transfer_ask(ram: &mut Ram, xfer: MpioTransferAsk) -> Vec<String> 
 /// On Phoenix, wrapper 0 is PHY lanes 0-19 and wrapper 1 is 20+.
 /// On SP5/SP6 (Siena/Genoa/Turin), each 16-lane window in `0..128` is its own
 /// `(ios, wrapper)` pair, and `128..132` / `132..136` are wrapper 2 on even IOSes.
-fn mpio_get_ask(ram: &mut Ram, get_ask: crate::smn::MpioGetAsk, soc: AmdSoc, has_nic: bool) {
+fn mpio_get_ask(
+    ram: &mut Ram,
+    get_ask: crate::smn::MpioGetAsk,
+    smn: &mut Smn,
+    nvme: Option<Bdf>,
+    nic: Option<Bdf>,
+) {
     const ASK: u64 = 0x34;
+    let soc = smn.soc();
+    if get_ask.phase == 0x30 {
+        smn.mpio_links.clear();
+    }
     let mut local = [0u32; 16];
-    for i in 0..u64::from(get_ask.count) {
+    let available = (ram.len() as u64).saturating_sub(get_ask.buffer) / ASK;
+    for i in 0..u64::from(get_ask.count).min(available) {
         let ask = get_ask.buffer + i * ASK;
         let lane = ram.read(ask, Width::B4) as u32;
         let start_lane = lane & 0xffff;
@@ -2418,9 +2568,21 @@ fn mpio_get_ask(ram: &mut Ram, get_ask: crate::smn::MpioGetAsk, soc: AmdSoc, has
                 }
             }
         };
-        let trained = device == (2 << 3 | 5)
-            || (has_nic && device == (2 << 3 | 1))
-            || (soc == AmdSoc::Siena && start_lane >= 128);
+        let port = Bdf::new(0, ((device >> 3) & 31) as u8, (device & 7) as u8);
+        let trained = if soc == AmdSoc::Phoenix {
+            // MPIO policy addresses the physical start lane, not the PCI
+            // function. Lotus wires the SSD to 02.4, the K11 to 02.5.
+            let present = Some(port) == nvme || Some(port) == nic;
+            if present && get_ask.phase == 0x30 {
+                smn.mpio_links
+                    .insert(start_lane as u16, (port, Retrain::Firmware));
+            }
+            present
+        } else {
+            device == (2 << 3 | 5)
+                || (nic.is_some() && device == (2 << 3 | 1))
+                || (soc == AmdSoc::Siena && start_lane >= 128)
+        };
         let state = match get_ask.phase {
             1 => 1,
             6 => 2,
@@ -2519,6 +2681,11 @@ impl Chipset for Phoenix {
         // FCH SPI MMIO
         if (0xfec1_0000..0xfec1_1000).contains(&addr) {
             return Some(Hit::new(&mut self.spi, addr - 0xfec1_0000, "fch_spi"));
+        }
+        if (0xfec1_1000..0xfec1_2000).contains(&addr)
+            && self.host_bridge.smn.borrow().soc() == AmdSoc::Phoenix
+        {
+            return Some(Hit::new(&mut self.hfp_spi, addr - 0xfec1_1000, "hfp_spi"));
         }
         // FCH eSPI MMIO
         if (0xfec2_0000..0xfec2_1000).contains(&addr) {
@@ -2754,6 +2921,13 @@ impl Chipset for Phoenix {
                     return Some(Hit::new(&mut self.pm1, u64::from(port - pm1_base), "pm1"));
                 }
                 if let Some((dev, off, name)) = self.io.lookup(u64::from(port)) {
+                    // Client board peripherals are downstream of eSPI. A
+                    // missing decode must look like an undriven bus.
+                    if self.host_bridge.smn.borrow().soc() == AmdSoc::Phoenix
+                        && !self.espi_mmio.decodes_port(port, width)
+                    {
+                        return None;
+                    }
                     return Some(Hit::new(dev, off, name.to_owned()));
                 }
                 None
@@ -2817,9 +2991,15 @@ impl Chipset for Phoenix {
         }
         let get_ask = self.host_bridge.smn.borrow_mut().take_mpio_get_ask();
         if let Some(get_ask) = get_ask {
-            let soc = self.host_bridge.smn.borrow().soc();
-            mpio_get_ask(&mut self.ram, get_ask, soc, self.nic.is_some());
-            self.host_bridge.smn.borrow_mut().mpio_done();
+            let mut smn = self.host_bridge.smn.borrow_mut();
+            mpio_get_ask(
+                &mut self.ram,
+                get_ask,
+                &mut smn,
+                self.nvme.as_ref().map(|_| self.nvme_bridge),
+                self.nic.as_ref().map(|_| self.nic_bridge),
+            );
+            smn.mpio_done();
         }
         for node in &self.peer_fabric.nodes {
             let transfer_ask = node.smn.borrow_mut().take_mpio_transfer_ask();
@@ -2832,10 +3012,14 @@ impl Chipset for Phoenix {
             }
             let get_ask = node.smn.borrow_mut().take_mpio_get_ask();
             if let Some(get_ask) = get_ask {
-                let soc = node.smn.borrow().soc();
-                mpio_get_ask(&mut self.ram, get_ask, soc, false);
-                node.smn.borrow_mut().mpio_done();
+                let mut smn = node.smn.borrow_mut();
+                mpio_get_ask(&mut self.ram, get_ask, &mut smn, None, None);
+                smn.mpio_done();
             }
+        }
+        let table = self.host_bridge.smn.borrow_mut().power.pending_table.take();
+        if let Some(address) = table {
+            self.transfer_power_table(address);
         }
         self.process_psp_cmd();
         for node in &self.peer_fabric.nodes {
@@ -2915,6 +3099,13 @@ impl Chipset for Phoenix {
                 .filter_map(|(controller, _)| controller.next_event_ns()),
         )
         .min()
+    }
+
+    fn report_gaps(&self, audit: &mut femu_pc::Audit) {
+        self.host_bridge.smn.borrow().report_gaps(audit);
+        for gap in &self.handoff_gaps {
+            *audit.gaps.entry(format!("FirmwareGap {gap}")).or_default() += 1;
+        }
     }
 
     fn take_trace_events(&mut self) -> Vec<String> {
@@ -3262,7 +3453,10 @@ mod tests {
     fn apob_encodes_configured_core_count() {
         let bytes = apob::build_apob_with_cores(DEFAULT_TOM, &[], 4);
         // Header (0x10) + Group 9 Type 9 (0x40 with 0 holes) + Group 3 Type 3 header (0x30).
-        let ccx_data = &bytes[0x10 + 0x40 + 0x30..];
+        let ccx = &bytes[0x10 + 0x40..];
+        let size = u32::from_le_bytes(ccx[12..16].try_into().unwrap()) as usize;
+        let ccx_data = &ccx[0x30..size];
+        assert_eq!(ccx_data.len(), 26, "Phoenix APOB 3/3 has one CCD");
         assert_eq!(ccx_data[0], 0); // CCD 0
         assert_eq!(ccx_data[1], 0); // Complex 0
         for core in 0..4 {
@@ -3338,6 +3532,28 @@ mod tests {
         phx.ioapic.acknowledge();
         phx.tick();
         assert!(!phx.ioapic.pending());
+    }
+
+    #[test]
+    fn boot_done_checks_both_hfp_rom_paths_via_the_smn_alias() {
+        let mut phx = test_phoenix();
+        let boot_done = |phx: &mut Phoenix| {
+            phx.host_bridge.smn_write(0x0381_0570, 0x06 << 16);
+            phx.tick();
+            phx.host_bridge.smn_read(0x0381_0570) & 0xffff
+        };
+        let write = |phx: &mut Phoenix, addr, width, value| {
+            let hit = phx.memory(addr, Access::default()).unwrap();
+            hit.device.write(hit.offset, width, value);
+        };
+        write(&mut phx, 0xfec1_101d, Width::B1, 2);
+        assert_ne!(boot_done(&mut phx), 0, "ROM enables still set");
+        write(&mut phx, 0xfec1_101d, Width::B1, 0);
+        write(&mut phx, 0xfec1_1000, Width::B4, 0);
+        assert_ne!(boot_done(&mut phx), 0, "CS0 still selected");
+        write(&mut phx, 0xfec1_101d, Width::B1, 2);
+        phx.host_bridge.smn_write(crate::smn::HFP_SPI, 0x00c0_0000);
+        assert_eq!(boot_done(&mut phx), 0, "ROM enables are clear-only");
     }
 
     #[test]

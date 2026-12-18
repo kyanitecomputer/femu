@@ -143,9 +143,10 @@ pub fn build_apob_for_soc_with_sockets(
     // Entry: Group 3 (CCX), Type 3, Instance 0: CCD logical-to-physical map.
     let core_count = cores.clamp(1, 8);
     let map = match soc {
-        // Phoenix: 8 CCD slots × (1 CCD id + 1 complex × (1 id + 8 cores × 3)) = 8 × 0x1a.
+        // Phoenix ABL emits one CCD, not a server-sized array padded with
+        // absent CCDs. The next record immediately follows the 26-byte map.
         AmdSoc::Phoenix => {
-            let mut map = vec![0xffu8; 8 * (1 + 1 + 8 * 3)];
+            let mut map = vec![0xffu8; 1 + 1 + 8 * 3];
             map[0] = 0; // CCD 0
             map[1] = 0; // Complex 0
             for core in 0..core_count {

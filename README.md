@@ -89,6 +89,35 @@ an absent TPM. The direct kernel boot path bypasses firmware raminit.
 and `x60/spd-50.bin` after a release build. It checks the missing-DIMM path,
 postcar, a timing perturbation, HPET, SMBus and both TPM configurations.
 
+### Framework 16 hardware regressions
+
+```sh
+cargo build --release
+bash tests/fw16.sh framework-lotus.rom disk.img
+```
+
+Use a local fstart Lotus image and a disk image to populate the NVMe slot.
+The check stops at `starting the payload`. It requires a successful PSP
+BootDone and checks the firmware settings that broke on unit 00516. It does
+not run Linux or put the machine to sleep.
+
+* The Phoenix APOB has one CCD. A firmware parser expecting eight fails
+  before it can start the other CPUs.
+* `--coverage` reports `FirmwareGap` for inconsistent AMD CPU routing,
+  C-state ports that overlap a device, missing FCH legacy timer setup,
+  and unsafe fingerprint SPI access. The timer check compares the programmed
+  fields, not interrupt delivery. BootDone returns an error where the real
+  PSP stops with code `8072`.
+* At BootDone, Phoenix compares the transferred power table with the live
+  mux for pins 19 and 20, checks the S0i3 entry and MMHUB restore settings,
+  and records the EC windows, SMU buffers and trained NVMe lane in
+  `--event-log`. The board test requires the tools buffer, EC ports that
+  survive the reassignment of window 0 to COM1, and no MPIO retraining of
+  the powered-off SSD. The K11 does not require that last setting.
+
+`AssumedSuccess` marks mailbox acknowledgements without a model of the
+operation. The script does not reject these. Use `--strict` for that.
+
 ## Writing a device
 
 A device is a struct whose registers are fields; `#[derive(Device)]` supplies

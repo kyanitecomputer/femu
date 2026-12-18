@@ -196,6 +196,12 @@ impl PciIntr {
             .filter(|&pin| usize::from(pin) < femu_pc::ioapic::PINS)
     }
 
+    /// Compare the IntrMisc0Map fields set in FCH HW ACPI init. The
+    /// neighboring IntrMiscMap bits 1 and 3 select IRQ1 and IRQ12, not IRQ0.
+    pub(crate) fn legacy_timer_routed(&self) -> bool {
+        self.routes[0x09] & 0x76 == 0x10
+    }
+
     /// Carries the UARTs' interrupt lines to where the table routes them:
     /// an edge to the IOAPIC, the level to the PIC input.
     pub fn deliver_uarts(&self, uarts: &FchUarts, ioapic: &mut IoApic, pic: &[Line; 16]) {
@@ -569,6 +575,39 @@ pub(crate) struct FchEspiMmio {
 impl FchEspiMmio {
     pub(crate) fn take_trace_events(&mut self) -> Vec<String> {
         std::mem::take(&mut self.trace_events)
+    }
+
+    // Slave 0 generic I/O ranges. Each bank contains four 16-bit bases
+    // followed by four 8-bit inclusive limits relative to those bases.
+    const IO_BANKS: [(u64, u8); 4] = [(0x44, 8), (0x80, 16), (0x8c, 20), (0xb0, 24)];
+
+    pub(crate) fn decodes_port(&mut self, port: u16, width: Width) -> bool {
+        let fixed = match (port, width) {
+            (0x2e | 0x2f, Width::B1) | (0x2e, Width::B2) => 1,
+            (0x60 | 0x64, Width::B1) => 2,
+            (0x80, Width::B1) => 4,
+            _ => 0,
+        };
+        self.regs.read(0x40, Width::B1) & fixed != 0 || self.io_windows(port, width) != 0
+    }
+
+    /// All enabled windows covering this access. More than one can match.
+    pub(crate) fn io_windows(&mut self, port: u16, width: Width) -> u16 {
+        let enable = self.regs.read(0x40, Width::B4);
+        let mut matches = 0;
+        for (bank, (base, bit)) in Self::IO_BANKS.into_iter().enumerate() {
+            for i in 0..4u64 {
+                if enable & (1 << (u64::from(bit) + i)) == 0 {
+                    continue;
+                }
+                let start = self.regs.read(base + 2 * i, Width::B2);
+                let end = start + self.regs.read(base + 8 + i, Width::B1);
+                if start <= u64::from(port) && u64::from(port) + width.bytes() - 1 <= end {
+                    matches |= 1 << (bank * 4 + i as usize);
+                }
+            }
+        }
+        matches
     }
 
     /// Pre-programs up to 3 slave0 I/O decode ranges `(base, size)` as ABL does.
@@ -1248,6 +1287,10 @@ mod tests {
         intr.write(0, Width::B1, 0xf4);
         intr.write(1, Width::B1, 0xff);
         assert_eq!(intr.read(1, Width::B1), 0x1f, "bits 7:5 reserved");
+        assert!(!intr.legacy_timer_routed());
+        intr.write(0, Width::B1, 0x09);
+        intr.write(1, Width::B1, 0x91);
+        assert!(intr.legacy_timer_routed(), "independent of PS/2 routing");
     }
 
     #[test]
@@ -1298,6 +1341,23 @@ mod tests {
         let did_vid = tis.read(0xf00, Width::B4);
         assert_ne!(did_vid, 0);
         assert_ne!(did_vid, 0xffff_ffff);
+    }
+
+    #[test]
+    fn espi_decode_follows_live_enable_base_and_inclusive_size() {
+        let mut espi = FchEspiMmio::default();
+        espi.program_io_ranges(&[(0x62, 5)]);
+        assert!(espi.decodes_port(0x60, Width::B1));
+        assert!(!espi.decodes_port(0x2e, Width::B1));
+        assert_eq!(espi.io_windows(0x66, Width::B1), 1);
+        assert_eq!(espi.io_windows(0x66, Width::B2), 0);
+        espi.write(0x82, Width::B2, 0x66);
+        assert_eq!(espi.io_windows(0x66, Width::B1), 1);
+        espi.write(0x42, Width::B2, 2);
+        assert_eq!(espi.io_windows(0x66, Width::B1), 1 | (1 << 5));
+        espi.write(0x44, Width::B2, 0x3f8);
+        assert_eq!(espi.io_windows(0x62, Width::B1), 0);
+        assert_eq!(espi.io_windows(0x66, Width::B1), 1 << 5);
     }
 
     #[test]

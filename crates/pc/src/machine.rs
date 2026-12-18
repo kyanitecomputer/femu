@@ -76,6 +76,9 @@ struct CoreState {
     cache: CacheAsRam,
     /// Revision of the microcode update loaded on this core; zero for none.
     microcode_revision: u64,
+    /// A parked AP can be back in wait-for-SIPI after firmware ran on it.
+    /// Like the routing MSRs, this survives an INIT IPI.
+    started: bool,
     tsc_offset: u64,
 }
 
@@ -88,6 +91,7 @@ impl CoreState {
             cr0: 0x6000_0010,
             cache: CacheAsRam::default(),
             microcode_revision: 0,
+            started: false,
             tsc_offset: 0,
         }
     }
@@ -276,6 +280,7 @@ impl<C: Chipset> Machine<C> {
                 self.cpus[target] = self.reset_state.clone();
                 self.cpus[target].seg[seg::CS].base = self.reset_cs_base;
                 self.waiting[target] = false;
+                self.system.cores[target].started = true;
                 let apic_id = self.system.cores[target].topology.apic_id;
                 self.system.log(format_args!(
                     "AP {target} (apic={apic_id:#x}) released at reset vector CS.base={:#010x}",
@@ -433,6 +438,7 @@ impl<C: Chipset> Machine<C> {
                     };
                     cpu.ip = 0;
                     self.waiting[target] = false;
+                    self.system.cores[target].started = true;
                 }
                 _ => {}
             }
@@ -894,6 +900,48 @@ impl<C: Chipset> Runnable for Machine<C> {
     fn report_gaps(&mut self) {
         if let Some(audit) = &mut self.system.trace.audit {
             self.system.chipset.report_gaps(audit);
+            if self.system.vendor != CpuVendor::Amd {
+                return;
+            }
+            // AMD C-state reads terminate at the CPU, before a peripheral
+            // can respond. Check the programmed port on each core against
+            // the chipset's current decode without issuing an I/O read.
+            let msrs = &self.system.msrs;
+            for cpu in 0..self.cpus.len() {
+                if let Some(base) = msrs.read(cpu, 0xc001_0073).filter(|&v| v != 0)
+                    && let Some(hit) = self.system.chipset.port(base as u16, Width::B1)
+                {
+                    let gap = format!(
+                        "FirmwareGap CStateBaseAddr {base:#x} overlaps {}",
+                        hit.label
+                    );
+                    *audit.gaps.entry(gap).or_default() += 1;
+                }
+                // Compare only cores firmware has initialized, not APs
+                // still held at reset. Ignore transient MTRR edit access.
+                if cpu == 0
+                    || !self.system.cores[cpu].started
+                    || self.system.cores[cpu].topology.socket
+                        != self.system.cores[0].topology.socket
+                {
+                    continue;
+                }
+                for (index, mask, name) in [
+                    (0xc001_0010, 0x74_0000, "SYSCFG DRAM routing"),
+                    (0xc001_001a, u64::MAX, "TOP_MEM"),
+                    (0xc001_001d, u64::MAX, "TOP_MEM2"),
+                    (0xc001_0058, u64::MAX, "MMIO_CFG_BASE"),
+                ] {
+                    if let (Some(bsp), Some(ap)) = (msrs.read(0, index), msrs.read(cpu, index))
+                        && (bsp ^ ap) & mask != 0
+                    {
+                        let gap = format!(
+                            "FirmwareGap cpu{cpu} {name} {ap:#x} differs from BSP {bsp:#x}"
+                        );
+                        *audit.gaps.entry(gap).or_default() += 1;
+                    }
+                }
+            }
         }
     }
 

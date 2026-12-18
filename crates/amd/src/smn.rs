@@ -195,11 +195,17 @@ pub fn smu_msg_name_for(soc: AmdSoc, msg: u32) -> &'static str {
         AmdSoc::Phoenix => match msg {
             0x01 => "TestMessage",
             0x02 => "GetSmuVersion",
+            0x03 => "GetBiosIfVersion",
             0x04 => "GetName",
-            0x05 => "SetBiosDramAddrLow",
-            0x06 => "SetBiosDramAddrHigh",
+            0x05 => "EnableSmuFeatures",
+            0x0d => "SetBiosDramAddr",
+            0x0e => "SetToolsDramAddr",
+            0x10 => "TransferTableDramToSmu",
             0x2b => "UsbInit",
             0x2c => "UsbConfigUpdate",
+            0x4e => "PowerGateMmHub",
+            0x53 => "SetS2dAddr",
+            0x54 => "SetS0i3PmeTurnOffDelay",
             _ => "Unknown",
         },
         AmdSoc::Siena | AmdSoc::Genoa | AmdSoc::Turin => match msg {
@@ -326,10 +332,54 @@ pub fn mpio_phase_name(phase: u32) -> &'static str {
     }
 }
 
+/// Host fingerprint SPI, distinct from the host's BIOS SPI100 controller.
+pub(crate) const HFP_SPI: u32 = 0x02dc_7000;
+const HFP_ROM_ENABLES: u32 = 0x00c0_0000; // SPICntrl0[23:22], clear only
+
+/// A table whose layout we cannot decode is not evidence that firmware
+/// omitted it or set the wrong pin functions.
+#[derive(Default)]
+pub(crate) enum PowerTable {
+    #[default]
+    Missing,
+    Unmodelled,
+    Loaded {
+        resume_mux: [u8; 2],
+    },
+}
+
+/// State retained by Phoenix power firmware, not the live mailbox arguments.
+#[derive(Default)]
+pub(crate) struct PhoenixPower {
+    features: u64,
+    bios_dram: u64,
+    pub pending_table: Option<u64>,
+    pub table: PowerTable,
+    pub mmhub_save: bool,
+    pub tools_dram: Option<u64>,
+    pub trace_dram: Option<(u64, u32)>,
+}
+
+impl PhoenixPower {
+    pub fn s0i3_enabled(&self) -> bool {
+        self.features & (1 << 40) != 0
+    }
+}
+
+/// MPIO identifies each trained link by its first physical lane. The
+/// resume policy applies to that link, not to the next vacant PCI function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retrain {
+    Firmware,
+    Os,
+}
+
 /// State of the SMN register fabric for one die.
 pub struct Smn {
     soc: AmdSoc,
     regs: BTreeMap<u32, u32>,
+    pub(crate) power: PhoenixPower,
+    assumptions: crate::Assumptions,
     /// Shared SPI flash backing the 64 MiB SMN ROM window (`0x4400_0000..0x4800_0000`).
     flash: NorFlash,
     /// PSP C2P mailbox command/status register.
@@ -348,6 +398,7 @@ pub struct Smn {
     /// of the last TRANSFER_ASK and the phase of the last SETUP_LINK.
     mpio_asks: u32,
     mpio_phase: u32,
+    pub(crate) mpio_links: BTreeMap<u16, (femu_pci::Bdf, Retrain)>,
     /// Firmware-programmed strap values by (core instance, strap index).
     /// PCI capability exposure is not yet derived from these values.
     mpio_straps: BTreeMap<(u16, u16), u32>,
@@ -380,6 +431,9 @@ impl Smn {
 
     pub fn with_soc(flash: NorFlash, cores: usize, soc: AmdSoc) -> Self {
         let mut regs = BTreeMap::new();
+        if soc == AmdSoc::Phoenix {
+            regs.insert(HFP_SPI, HFP_ROM_ENABLES);
+        }
         // MP0_C2PMSG_37 / PSP feature flags: report normal boot (not recovery).
         regs.insert(0x0381_0594, 0);
         regs.insert(0x0381_0994, 0);
@@ -405,6 +459,8 @@ impl Smn {
         Self {
             soc,
             regs,
+            power: PhoenixPower::default(),
+            assumptions: crate::Assumptions::default(),
             flash,
             psp_cmd: C2P_READY,
             psp_buf_lo: 0,
@@ -416,6 +472,7 @@ impl Smn {
             mpio_resp: MPIO_READY_OK,
             mpio_asks: 0,
             mpio_phase: 0,
+            mpio_links: BTreeMap::new(),
             mpio_straps: BTreeMap::new(),
             mpio_transfer_ask: None,
             mpio_get_ask: None,
@@ -447,6 +504,27 @@ impl Smn {
         std::mem::take(&mut self.trace_events)
     }
 
+    pub(crate) fn unmodelled_table(&mut self, field: &'static str) {
+        self.assumptions.record(field, 0x10);
+    }
+
+    pub(crate) fn report_gaps(&self, audit: &mut femu_pc::Audit) {
+        self.assumptions.report(audit);
+    }
+
+    /// Phoenix PSP BootDone checks both ROM enables and the ROM chip
+    /// select. The two client boards boot from CS0; CS2 is not mandatory.
+    pub(crate) fn hfp_reaches_rom(&self) -> bool {
+        let control = self.regs.get(&HFP_SPI).copied().unwrap_or_default();
+        let alt_cs = self
+            .regs
+            .get(&(HFP_SPI + 0x1c))
+            .copied()
+            .unwrap_or_default()
+            >> 8;
+        control & HFP_ROM_ENABLES != 0 || alt_cs & 3 == 0
+    }
+
     fn smu_args_at(&self, arg_base: u32) -> [u32; 6] {
         std::array::from_fn(|i| {
             self.regs
@@ -471,7 +549,7 @@ impl Smn {
 
     fn handle_smu_msg(&mut self, msg: u32, channel: u8) {
         // channel: 0 = Phoenix primary (0x03b1_0528), 1 = RS/server (0x03b1_0530), 2 = BRH/Turin (0x03b1_0930)
-        let (_, _, primary_args, msg_limit, version) = self.soc.smu_mailbox();
+        let (_, _, _, msg_limit, version) = self.soc.smu_mailbox();
         let arg_base = match channel {
             0 => MP1_C2P_ARG_BASE,
             1 => {
@@ -518,11 +596,31 @@ impl Smn {
                         None => (SMU_RESP_UNKNOWN_CMD, args[0]),
                     }
                 }
-                _ => {
-                    // Mirror primary args if different.
-                    let _ = primary_args;
+                _ if self.soc == AmdSoc::Phoenix && channel == 0 => {
+                    let pair = u64::from(args[0]) | (u64::from(args[1]) << 32);
+                    match msg {
+                        // Feature requests are additive. A later request for
+                        // another feature must not turn S0i3 back off.
+                        0x05 => self.power.features |= pair,
+                        0x0d => self.power.bios_dram = pair,
+                        0x0e => self.power.tools_dram = Some(pair),
+                        0x53 => self.power.trace_dram = Some((pair, args[2])),
+                        // Table 3 is GPIO data, not another power table.
+                        0x10 if args[0] == 0 => {
+                            self.power.pending_table = Some(self.power.bios_dram);
+                            self.smu_resp = 0;
+                            self.push_trace(format!(
+                                "SMU msg=0x10(TransferTableDramToSmu) table=PP addr={:#x} pending",
+                                self.power.bios_dram
+                            ));
+                            return;
+                        }
+                        0x4e => self.power.mmhub_save = true,
+                        _ => self.assumptions.record("SMU", msg),
+                    }
                     (SMU_RESP_OK, args[0])
                 }
+                _ => (SMU_RESP_OK, args[0]),
             }
         };
         match channel {
@@ -592,6 +690,10 @@ impl Smn {
     pub fn write(&mut self, addr: u32, value: u32) {
         let aligned = addr & !3;
         match aligned {
+            HFP_SPI if self.soc == AmdSoc::Phoenix => {
+                let writable = self.regs[&HFP_SPI] | !HFP_ROM_ENABLES;
+                self.regs.insert(aligned, value & writable);
+            }
             MP0_FTPM_CMD => {
                 if value != 0 {
                     self.trace_events
@@ -654,7 +756,11 @@ impl Smn {
             MPIO_C2P_CMD => {
                 let cmd = (value >> 8) & 0xff;
                 let args = self.mpio_args();
-                let name = mpio_cmd_name(cmd);
+                let name = match (self.soc, cmd) {
+                    (AmdSoc::Phoenix, 0x24) => "S0I3_LINK_POLICY",
+                    (AmdSoc::Phoenix, 0x25) => "PCIE_S0I3_EP",
+                    _ => mpio_cmd_name(cmd),
+                };
                 match cmd {
                     // TRANSFER_ASK: buffer in arg0(hi)/arg1(lo), type in arg2, ASK count in arg4.
                     0x07 => {
@@ -723,6 +829,15 @@ impl Smn {
                         ));
                     }
                     _ => {
+                        if self.soc == AmdSoc::Phoenix {
+                            if let (0x24, 3, Ok(lane)) = (cmd, args[1], u16::try_from(args[0]))
+                                && let Some((_, policy)) = self.mpio_links.get_mut(&lane)
+                            {
+                                *policy = Retrain::Os;
+                            } else {
+                                self.assumptions.record("MPIO", cmd);
+                            }
+                        }
                         self.trace_events.push(format!(
                             "MPIO cmd={cmd:#04x}({name}) args=[{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}]",
                             args[0], args[1], args[2], args[3], args[4], args[5]

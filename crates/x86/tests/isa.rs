@@ -745,6 +745,45 @@ mod host {
     }
 
     #[test]
+    fn dot_products_compare_quiet_nans_only_in_enabled_lanes() {
+        // DPPS xmm0,xmm1,95h: CI and femu forwarded different NaNs in lane 2.
+        let host = 0x00000000_7ff0f640_00000000_ffffffff;
+        let emulated = 0x00000000_ffffffff_00000000_ffffffff;
+        let compare = |x| dot_result(x, 0x95, Float::F32);
+        assert_eq!(compare(host), compare(emulated));
+        assert_ne!(compare(host), compare(0x7f80_0001 << 64 | 0xffff_ffff));
+        assert_ne!(compare(host), compare(0xffff_ffff));
+        assert_ne!(compare(host), compare(host | (0xffff_ffff << 32)));
+
+        // DPPD xmm0,xmm1,32h: both products were NaNs, only lane 1 enabled.
+        let host = 0xffffdd2096dee811_0000000000000000;
+        let emulated = 0x7ffcf3e6884e6798_0000000000000000;
+        let compare = |x| dot_result(x, 0x32, Float::F64);
+        assert_eq!(compare(host), compare(emulated));
+        assert_ne!(compare(host), compare(0x7ff0_0000_0000_0001 << 64));
+        assert_ne!(compare(host), compare(host | (1 << 63)));
+    }
+
+    /// Intel SDM, DPPS and DPPD: horizontal NaN priority is implementation dependent.
+    /// Only canonicalize quiet NaNs where the sum is broadcast. Masked
+    /// lanes, infinities, signaling NaNs and signed zeros stay bit-exact.
+    fn dot_result(mut value: u128, imm: u8, format: Float) -> u128 {
+        let (bits, quiet_nan) = match format {
+            Float::F32 => (32, 0x7fc0_0000_u128),
+            Float::F64 => (64, 0x7ff8_0000_0000_0000_u128),
+        };
+        let mask = (1_u128 << bits) - 1;
+        for lane in 0..128 / bits {
+            let shift = bits * lane;
+            if imm & (1 << lane) != 0 && (value >> shift) & quiet_nan == quiet_nan {
+                value &= !(mask << shift);
+                value |= quiet_nan << shift;
+            }
+        }
+        value
+    }
+
+    #[test]
     fn instructions_match_the_host() {
         let avx = is_x86_feature_detected!("avx");
         let thunk = Thunk::new();
@@ -817,6 +856,18 @@ mod host {
                 native.mxcsr = 0;
                 emulated.mxcsr = 0;
                 emulated.gpr[R15] = native.gpr[R15];
+                let dot_format = match instr.mnemonic() {
+                    Mnemonic::Dpps => Some(Float::F32),
+                    Mnemonic::Dppd => Some(Float::F64),
+                    _ => None,
+                };
+                if let Some(format) = dot_format {
+                    let dst = instr.op0_register().number();
+                    for state in [&mut native, &mut emulated] {
+                        state.ymm[dst][0] =
+                            dot_result(state.ymm[dst][0], instr.immediate8(), format);
+                    }
+                }
                 if !avx {
                     for (n, e) in native.ymm.iter_mut().zip(emulated.ymm.iter_mut()) {
                         n[1] = 0;

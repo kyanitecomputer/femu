@@ -152,10 +152,10 @@ impl Ast2500 {
         );
         let mac1 = Ftgmac100::new(clock.clone(), vic.line(IRQ_MAC1));
         let mac2 = Ftgmac100::new(clock.clone(), vic.line(IRQ_MAC2)).with_phy(Rtl8211e::new(0));
-        let wdt = Wdt::new(clock);
+        let wdt = Wdt::new(clock.clone());
         let i2c = AspeedI2c::new(vic.line(12));
-        // MX25L51245G 64 MiB JEDEC ID (0xc2, 0x20, 0x1a)
-        let fmc = Fmc::new(bmc_flash, [0xc2, 0x20, 0x1a]);
+        // The board's MT25QL512ABB, 64 MiB, JEDEC ID 0x20 0xba 0x20.
+        let fmc = Fmc::ast2500_fmc(bmc_flash, [0x20, 0xba, 0x20], clock);
         let fmc_ctrl = fmc.ctrl_device();
         let fmc_win = fmc.flash_window();
 

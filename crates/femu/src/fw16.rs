@@ -48,10 +48,14 @@ pub fn chipset(
     phoenix.enable_espi_open_drain_support();
 
     // ChromeOS EC (NPCX/Zephyr) on eSPI:
+    //   0x62, 0x66: ACPI data / command
     //   0x200..0x208: host command / status
     //   0x800..0x900: v3 packet buffer
     //   0xe00..0xf00: EC memory map ("EC" at 0xe20)
     //   0xf00..0x1000: Framework extended memmap (expansion bay config at 0xf50 = 0x00 => x8 bay)
+    phoenix
+        .io
+        .map(0x62, 5, "ec_acpi", femu_pc::ec::AcpiEc::default())?;
     let ec = Rc::new(RefCell::new(ChromeEcState::default()));
     phoenix
         .io
