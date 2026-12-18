@@ -81,6 +81,11 @@ options:
   --bmc-net <dhcp|loopback|none>
                            what AST2500 MAC2 (RTL8211E) is cabled to: an in-process DHCP
                            server (default), a loopback wire, or an unplugged cable
+  --bmc-ncsi <dhcp|none>   what AST2500 MAC1 (RMII, NC-SI) is cabled to: a host NIC's NC-SI
+                           sideband bridging to an in-process DHCP server (10.0.3.0/24), or
+                           nothing (default)
+  --bmc-ncsi-ports <1|2>   LAN ports behind the NC-SI package: one with the DHCP server, or
+                           two, the second with no cable (default 1)
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -469,6 +474,16 @@ pub enum BmcNet {
     None,
 }
 
+/// What the AST2500 BMC's MAC1 is cabled to (`--bmc-ncsi`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BmcNcsi {
+    /// Nothing: MAC1 has no wire.
+    #[default]
+    None,
+    /// An NC-SI network controller whose first port is cabled to an in-process DHCP server.
+    Dhcp,
+}
+
 /// AST2500 BMC configuration for `--machine ast2500` or `--machine mj11 --bmc-flash`.
 #[derive(Debug, Default)]
 pub struct BmcOptions {
@@ -488,6 +503,10 @@ pub struct BmcOptions {
     pub eeproms: Vec<(usize, u8, PathBuf)>,
     /// What MAC2 is cabled to; `None` when `--bmc-net` was not given.
     pub net: Option<BmcNet>,
+    /// What MAC1 is cabled to.
+    pub ncsi: BmcNcsi,
+    /// LAN ports of the NC-SI package, 1 or 2.
+    pub ncsi_ports: u8,
 }
 
 impl BmcOptions {
@@ -500,6 +519,7 @@ impl BmcOptions {
             || self.load.is_some()
             || !self.eeproms.is_empty()
             || self.net.is_some()
+            || self.ncsi != BmcNcsi::None
     }
 }
 
@@ -752,7 +772,10 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
     let mut mailbox_log = None;
     let mut cxl = false;
     let mut tpm = None;
-    let mut bmc = BmcOptions::default();
+    let mut bmc = BmcOptions {
+        ncsi_ports: 1,
+        ..BmcOptions::default()
+    };
 
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -915,6 +938,28 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                         ));
                     }
                 });
+            }
+            "--bmc-ncsi" => {
+                bmc.ncsi = match value()?.as_str() {
+                    "dhcp" => BmcNcsi::Dhcp,
+                    "none" => BmcNcsi::None,
+                    other => {
+                        return Err(format!(
+                            "unknown --bmc-ncsi {other} (expected dhcp or none)"
+                        ));
+                    }
+                };
+            }
+            "--bmc-ncsi-ports" => {
+                bmc.ncsi_ports = match value()?.as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    other => {
+                        return Err(format!(
+                            "unknown --bmc-ncsi-ports {other} (expected 1 or 2)"
+                        ));
+                    }
+                };
             }
             "--bmc-eeprom" => {
                 let raw = value()?;
@@ -1333,6 +1378,33 @@ mod tests {
             Some(PathBuf::from("card.img"))
         );
         assert!(parse_err(&["--machine", "s8040", "--sd", "card.img", "rom.bin"]).contains("--sd"));
+    }
+
+    #[test]
+    fn bmc_ncsi_is_off_by_default_and_needs_a_bmc() {
+        let opts = parse_ok(&["--machine", "ast2500", "bmc.bin"]);
+        assert_eq!(opts.bmc.ncsi, BmcNcsi::None);
+        let opts = parse_ok(&["--machine", "ast2500", "--bmc-ncsi", "dhcp", "bmc.bin"]);
+        assert_eq!((opts.bmc.ncsi, opts.bmc.ncsi_ports), (BmcNcsi::Dhcp, 1));
+        let opts = parse_ok(&[
+            "--machine",
+            "ast2500",
+            "--bmc-ncsi",
+            "dhcp",
+            "--bmc-ncsi-ports",
+            "2",
+            "bmc.bin",
+        ]);
+        assert_eq!(opts.bmc.ncsi_ports, 2);
+        assert!(
+            parse_err(&["--machine", "ast2500", "--bmc-ncsi", "rbt", "bmc.bin"]).contains("rbt")
+        );
+        assert!(
+            parse_err(&["--machine", "ast2500", "--bmc-ncsi-ports", "3", "bmc.bin"]).contains("3")
+        );
+        assert!(
+            parse_err(&["--machine", "x220", "--bmc-ncsi", "dhcp", "rom.bin"]).contains("--bmc")
+        );
     }
 
     #[test]

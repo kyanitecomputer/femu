@@ -39,10 +39,14 @@ use femu_pc::{Chipset, CpuModel, Machine, Trace};
 use femu_pci::Bdf;
 use femu_smbus::Eeprom;
 
-/// Cables the BMC's MAC2 as `--bmc-net` asks (an in-process DHCP server by default).
+/// Cables the BMC's MAC2 as `--bmc-net` asks (an in-process DHCP server by default) and its
+/// MAC1 as `--bmc-ncsi` asks (nothing by default).
 fn attach_bmc_net(soc: &mut femu_aspeed::Ast2500, options: &Options) {
     soc.mac2
         .attach_wire(mj11::bmc_wire(options.bmc.net.unwrap_or_default()));
+    if let Some(wire) = mj11::bmc_ncsi_wire(options.bmc.ncsi, options.bmc.ncsi_ports) {
+        soc.mac1.attach_wire(wire);
+    }
 }
 
 fn read_pxe_file(path: &Path, default_name: &str) -> Result<(String, Vec<u8>), Box<dyn Error>> {
