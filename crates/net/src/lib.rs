@@ -4,6 +4,7 @@
 
 pub mod mac;
 pub mod model;
+pub mod ncsi;
 pub mod nvm;
 pub mod phy;
 pub mod pxe;
@@ -16,6 +17,7 @@ pub use mac::IntelGbE;
 pub use model::{
     IntelGbEConfig, LinkMode, MacFamily, MacSpec, MeMode, NvmBank, NvmKind, PhyGen, UlpBoot,
 };
+pub use ncsi::{NcsiConfig, NcsiNic, NcsiStats, PassthroughStats};
 pub use pxe::{PxeConfig, PxeWire};
 pub use violation::NetViolation;
 pub use wire::{LoopbackWire, QueueWire, WireBackend, WireQueues};
