@@ -558,15 +558,37 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
                 soc.i2c.attach_eeprom(*bus, *addr, data);
             }
+            if let Some((n, fraction)) = options.bmc.flash_cut {
+                soc.fmc.plan_power_cut(n, fraction);
+            }
+            let fmc = soc.fmc.clone();
             let mut machine = femu_arm::Machine::new(soc, clock, trace);
             if let Some(path) = &options.bmc.load {
                 femu_aspeed::snapshot::load(&mut machine, path)?;
             }
-            let outcome =
-                runner::execute(&mut machine, options, options.max_instructions, |_| false)?;
+            let outcome = runner::execute(&mut machine, options, options.max_instructions, |_| {
+                fmc.cut_happened()
+            })?;
             if let Some(path) = &options.bmc.save {
                 femu_aspeed::snapshot::save(&machine, path)?;
                 eprintln!("[bmc] saved snapshot to {}", path.display());
+            }
+            // The end of the run is the power going away.
+            fmc.power_off();
+            if let Some(path) = &options.save_flash {
+                std::fs::write(path, fmc.image())
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
+            let violations = fmc.take_violations();
+            for v in &violations {
+                eprintln!("[bmc] flash violation: {v}");
+            }
+            if !violations.is_empty() {
+                return Err("flash violations".into());
+            }
+            if fmc.cut_happened() {
+                eprintln!("[bmc] power cut during the planned flash write");
+                return Ok(());
             }
             outcome.check(options, &machine.trace)
         }

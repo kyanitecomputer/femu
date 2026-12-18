@@ -24,6 +24,7 @@ options:
   --slot <auto|a|b>        PSP A/B recovery slot selection on mj11/md25-cg0/s8040/s4056
   --boot-slot <a|b>        alias for --slot <a|b>
   --save-flash <file>      save the (possibly modified) SPI flash image after the run
+                           (also --machine ast2500: a program or erase still running is cut short)
   --event-log <file>       write decoded firmware events (SMU/PSP/MPIO/SPI/IPMI/POST/PXE)
                            to a file (works even with --no-trace)
   --max-instructions <n>   stop after n instructions (default 100000000)
@@ -72,6 +73,8 @@ options:
   --bmc-save <file>        save AST2500 BMC state snapshot after the run
   --bmc-load <file>        restore AST2500 BMC state snapshot before running
   --bmc-eeprom <bus>:<hex>=<file>  attach a 24Cxx EEPROM on AST2500 I2C <bus> at 7-bit <hex>
+  --bmc-flash-cut <n>[:<percent>]  cut the AST2500 BMC's power during its <n>th flash program or
+                           erase, <percent> (default 50) of which is done, and stop there
   --instructions           also log every instruction executed
   --routes                 after the run, print where the chipset routes the
                            interrupt pins of its functions";
@@ -463,6 +466,9 @@ pub struct BmcOptions {
     pub save: Option<PathBuf>,
     /// Optional path to restore AST2500 BMC state snapshot before running.
     pub load: Option<PathBuf>,
+    /// Power cut during the nth flash program or erase of the BMC, and how much
+    /// of it is done: `(n, fraction)`.
+    pub flash_cut: Option<(u32, f64)>,
     /// Optional 24Cxx EEPROMs attached to AST2500 I2C buses `(bus, addr_7bit, path)`.
     pub eeproms: Vec<(usize, u8, PathBuf)>,
 }
@@ -475,6 +481,7 @@ impl BmcOptions {
             || self.wait_serial.is_some()
             || self.save.is_some()
             || self.load.is_some()
+            || self.flash_cut.is_some()
             || !self.eeproms.is_empty()
     }
 }
@@ -536,6 +543,18 @@ pub struct Options {
     pub tpm: Option<TpmKind>,
     /// AST2500 BMC options (`--bmc-*`).
     pub bmc: BmcOptions,
+}
+
+/// Parse `<n>[:<percent>]` of `--bmc-flash-cut`.
+fn parse_flash_cut(raw: &str) -> Result<(u32, f64), String> {
+    let usage = || format!("--bmc-flash-cut takes <n>[:<percent>], not {raw}");
+    let (n, percent) = raw.split_once(':').unwrap_or((raw, "50"));
+    let n: u32 = n.parse().map_err(|_| usage())?;
+    let percent: f64 = percent.parse().map_err(|_| usage())?;
+    if n == 0 || !(0.0..=100.0).contains(&percent) {
+        return Err(usage());
+    }
+    Ok((n, percent / 100.0))
 }
 
 pub(crate) fn strip_hex(v: &str) -> &str {
@@ -833,6 +852,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--bmc-wait-serial" => bmc.wait_serial = Some(value()?),
             "--bmc-save" => bmc.save = Some(PathBuf::from(value()?)),
             "--bmc-load" => bmc.load = Some(PathBuf::from(value()?)),
+            "--bmc-flash-cut" => bmc.flash_cut = Some(parse_flash_cut(&value()?)?),
             "--bmc-eeprom" => {
                 let raw = value()?;
                 let (loc, path) = raw
@@ -1098,6 +1118,17 @@ mod tests {
             }
         );
         assert!(parse_nic("bogus", false).unwrap_err().contains("i40e"));
+    }
+
+    #[test]
+    fn bmc_flash_cut_takes_a_count_and_a_percentage() {
+        let cut = |arg: &str| parse_ok(&["--machine", "ast2500", "--bmc-flash-cut", arg, "b.bin"]);
+        assert_eq!(cut("3").bmc.flash_cut, Some((3, 0.5)));
+        assert_eq!(cut("7:25").bmc.flash_cut, Some((7, 0.25)));
+        for bad in ["0", "x", "3:101", "3:x", ""] {
+            let err = parse_err(&["--machine", "ast2500", "--bmc-flash-cut", bad, "b.bin"]);
+            assert!(err.contains("--bmc-flash-cut"), "{bad}: {err}");
+        }
     }
 
     #[test]
