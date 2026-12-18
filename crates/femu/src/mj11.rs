@@ -10,7 +10,8 @@ use femu_amd::zeppelin::{Zeppelin, ZeppelinConfig};
 use femu_aspeed::host::Ast2500SuperIo;
 use femu_bus::Clock;
 use femu_net::{
-    IntelGbE, IntelGbEConfig, LinkMode, LoopbackWire, MacFamily, PxeConfig, PxeWire, WireBackend,
+    HostForward, IntelGbE, IntelGbEConfig, LinkMode, LoopbackWire, MacFamily, PxeConfig, PxeWire,
+    UserWire, WireBackend,
 };
 use femu_spi::amd::AmdSpi100Config;
 
@@ -91,14 +92,31 @@ pub fn chipset(
 /// The cable on the AST2500 BMC's MAC2 for `--bmc-net`.
 ///
 /// The DHCP wire answers ARP and DHCP like the host-side `--pxe` server, without a boot file.
-pub fn bmc_wire(net: BmcNet) -> Box<dyn WireBackend> {
-    match net {
+pub fn bmc_wire(
+    net: BmcNet,
+    forwards: &[HostForward],
+    clock: Clock,
+) -> Result<Box<dyn WireBackend>, String> {
+    Ok(match net {
         BmcNet::Dhcp => Box::new(PxeWire::new(PxeConfig::new("", Vec::new()))),
+        BmcNet::User => {
+            let cfg = PxeConfig::new("", Vec::new());
+            let guest = cfg.client_ip;
+            let wire =
+                UserWire::new(cfg, clock, forwards).map_err(|e| format!("--bmc-hostfwd: {e}"))?;
+            for f in forwards {
+                eprintln!(
+                    "femu: forwarding host {} to BMC {}.{}.{}.{}:{}",
+                    f.bind, guest[0], guest[1], guest[2], guest[3], f.guest_port
+                );
+            }
+            Box::new(wire)
+        }
         BmcNet::Loopback => Box::new(LoopbackWire::new()),
         BmcNet::None => {
             let mut wire = LoopbackWire::new();
             wire.set_link_up(false);
             Box::new(wire)
         }
-    }
+    })
 }

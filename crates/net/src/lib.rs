@@ -9,6 +9,7 @@ pub mod phy;
 pub mod pxe;
 pub mod regs;
 pub mod ring;
+pub mod user;
 pub mod violation;
 pub mod wire;
 
@@ -17,5 +18,6 @@ pub use model::{
     IntelGbEConfig, LinkMode, MacFamily, MacSpec, MeMode, NvmBank, NvmKind, PhyGen, UlpBoot,
 };
 pub use pxe::{PxeConfig, PxeWire};
+pub use user::{HostForward, UserWire};
 pub use violation::NetViolation;
 pub use wire::{LoopbackWire, QueueWire, WireBackend, WireQueues};

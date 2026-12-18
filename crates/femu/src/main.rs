@@ -25,6 +25,7 @@ use std::ops::DerefMut;
 use std::path::Path;
 use std::process::ExitCode;
 
+use cli::BmcNet;
 use cli::{Board, CliAction, NicSpec, Options, TpmKind, USAGE};
 use femu_amd::fabric::CoreCount;
 use femu_amd::smn::AmdSoc;
@@ -40,9 +41,23 @@ use femu_pci::Bdf;
 use femu_smbus::Eeprom;
 
 /// Cables the BMC's MAC2 as `--bmc-net` asks (an in-process DHCP server by default).
-fn attach_bmc_net(soc: &mut femu_aspeed::Ast2500, options: &Options) {
-    soc.mac2
-        .attach_wire(mj11::bmc_wire(options.bmc.net.unwrap_or_default()));
+fn attach_bmc_net(
+    soc: &mut femu_aspeed::Ast2500,
+    options: &Options,
+    clock: Clock,
+) -> Result<(), Box<dyn Error>> {
+    // Forwarded ports need the stack of the user net, which they therefore imply.
+    let net = options
+        .bmc
+        .net
+        .unwrap_or(if options.bmc.hostfwd.is_empty() {
+            BmcNet::default()
+        } else {
+            BmcNet::User
+        });
+    let wire = mj11::bmc_wire(net, &options.bmc.hostfwd, clock)?;
+    soc.mac2.attach_wire(wire);
+    Ok(())
 }
 
 fn read_pxe_file(path: &Path, default_name: &str) -> Result<(String, Vec<u8>), Box<dyn Error>> {
@@ -560,7 +575,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 None,
                 None,
             );
-            attach_bmc_net(&mut soc, options);
+            attach_bmc_net(&mut soc, options, clock.clone())?;
             for (bus, addr, path) in &options.bmc.eeproms {
                 let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
                 soc.i2c.attach_eeprom(*bus, *addr, data);
@@ -639,7 +654,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     None,
                     None,
                 );
-                attach_bmc_net(&mut bmc_soc, options);
+                attach_bmc_net(&mut bmc_soc, options, clock.clone())?;
                 for (bus, addr, path) in &options.bmc.eeproms {
                     let data =
                         std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
