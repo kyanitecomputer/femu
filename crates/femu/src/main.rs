@@ -33,8 +33,8 @@ use femu_bus::Clock;
 use femu_intel::ich::IchSouthbridge;
 use femu_intel::{merom, model_206ax, yonah};
 use femu_net::{
-    IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily, NcsiConfig, NcsiNic, PxeConfig, PxeWire,
-    WireBackend,
+    HostForward, IntelGbE, IntelGbEConfig, LoopbackWire, MacFamily, NcsiConfig, NcsiNic, PxeConfig,
+    PxeWire, UserWire, WireBackend,
 };
 use femu_pc::ata::AtaDrive;
 use femu_pc::{Chipset, CpuModel, Machine, Trace};
@@ -44,16 +44,33 @@ use femu_smbus::Eeprom;
 /// The cable on the AST2500 BMC's MAC2 for `--bmc-net`.
 ///
 /// The DHCP wire answers ARP and DHCP like the host-side `--pxe` server, without a boot file.
-fn bmc_wire(net: cli::BmcNet) -> Box<dyn WireBackend> {
-    match net {
+fn bmc_wire(
+    net: cli::BmcNet,
+    forwards: &[HostForward],
+    clock: Clock,
+) -> Result<Box<dyn WireBackend>, String> {
+    Ok(match net {
         cli::BmcNet::Dhcp => Box::new(PxeWire::new(PxeConfig::new("", Vec::new()))),
+        cli::BmcNet::User => {
+            let cfg = PxeConfig::new("", Vec::new());
+            let guest = cfg.client_ip;
+            let wire =
+                UserWire::new(cfg, clock, forwards).map_err(|e| format!("--bmc-hostfwd: {e}"))?;
+            for f in forwards {
+                eprintln!(
+                    "femu: forwarding host {} to BMC {}.{}.{}.{}:{}",
+                    f.bind, guest[0], guest[1], guest[2], guest[3], f.guest_port
+                );
+            }
+            Box::new(wire)
+        }
         cli::BmcNet::Loopback => Box::new(LoopbackWire::new()),
         cli::BmcNet::None => {
             let mut wire = LoopbackWire::new();
             wire.set_link_up(false);
             Box::new(wire)
         }
-    }
+    })
 }
 
 /// The cable on the AST2500 BMC's MAC1 for `--bmc-ncsi`: the NC-SI sideband of the host NIC.
@@ -79,12 +96,26 @@ fn bmc_ncsi_wire(ncsi: cli::BmcNcsi, ports: u8) -> Option<Box<dyn WireBackend>> 
 
 /// Cables the BMC's MAC2 as `--bmc-net` asks (an in-process DHCP server by default) and its
 /// MAC1 as `--bmc-ncsi` asks (nothing by default).
-fn attach_bmc_net(soc: &mut femu_aspeed::Ast2500, options: &Options) {
+fn attach_bmc_net(
+    soc: &mut femu_aspeed::Ast2500,
+    options: &Options,
+    clock: Clock,
+) -> Result<(), Box<dyn Error>> {
+    // Forwarded ports need the stack of the user net, which they therefore imply.
+    let net = options
+        .bmc
+        .net
+        .unwrap_or(if options.bmc.hostfwd.is_empty() {
+            cli::BmcNet::default()
+        } else {
+            cli::BmcNet::User
+        });
     soc.mac2
-        .attach_wire(bmc_wire(options.bmc.net.unwrap_or_default()));
+        .attach_wire(bmc_wire(net, &options.bmc.hostfwd, clock)?);
     if let Some(wire) = bmc_ncsi_wire(options.bmc.ncsi, options.bmc.ncsi_ports) {
         soc.mac1.attach_wire(wire);
     }
+    Ok(())
 }
 
 fn read_pxe_file(path: &Path, default_name: &str) -> Result<(String, Vec<u8>), Box<dyn Error>> {
@@ -603,7 +634,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                 None,
                 None,
             );
-            attach_bmc_net(&mut soc, options);
+            attach_bmc_net(&mut soc, options, clock.clone())?;
             for (bus, addr, path) in &options.bmc.eeproms {
                 let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
                 soc.i2c.attach_eeprom(*bus, *addr, data);
@@ -711,7 +742,7 @@ fn run(options: &Options) -> Result<(), Box<dyn Error>> {
                     None,
                     None,
                 );
-                attach_bmc_net(&mut bmc_soc, options);
+                attach_bmc_net(&mut bmc_soc, options, clock.clone())?;
                 for (bus, addr, path) in &options.bmc.eeproms {
                     let data =
                         std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;

@@ -4,7 +4,9 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use femu_amd::psp_boot::{Am4Cpu, PspBootSlot};
-use femu_net::{LinkMode, MacFamily, MeMode, UlpBoot};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+use femu_net::{HostForward, LinkMode, MacFamily, MeMode, UlpBoot};
 
 use crate::{report, runner};
 
@@ -92,9 +94,14 @@ options:
   --bmc-save <file>        save AST2500 BMC state snapshot after the run
   --bmc-load <file>        restore AST2500 BMC state snapshot before running
   --bmc-eeprom <bus>:<hex>=<file>  attach a 24Cxx EEPROM on AST2500 I2C <bus> at 7-bit <hex>
-  --bmc-net <dhcp|loopback|none>
+  --bmc-net <dhcp|user|loopback|none>
                            what AST2500 MAC2 (RTL8211E) is cabled to: an in-process DHCP
-                           server (default), a loopback wire, or an unplugged cable
+                           server (default), the same with a TCP/IP stack that forwards host
+                           ports (user, implied by --bmc-hostfwd), a loopback wire, or an
+                           unplugged cable
+  --bmc-hostfwd tcp:[<host-addr>]:<host-port>-:<guest-port>
+                           forward connections to a host port to a TCP port of the BMC
+                           (10.0.2.15); the host address defaults to 127.0.0.1; repeatable
   --bmc-ncsi <dhcp|none>   what AST2500 MAC1 (RMII, NC-SI) is cabled to: a host NIC's NC-SI
                            sideband bridging to an in-process DHCP server (10.0.3.0/24), or
                            nothing (default)
@@ -484,6 +491,8 @@ pub enum BmcNet {
     /// In-process ARP + DHCP server answering with a fixed lease.
     #[default]
     Dhcp,
+    /// The DHCP server plus a TCP/IP stack at its address that forwards host ports to the BMC.
+    User,
     /// Every transmitted frame comes straight back.
     Loopback,
     /// No cable: the PHY reports link down.
@@ -526,6 +535,8 @@ pub struct BmcOptions {
     pub ncsi: BmcNcsi,
     /// LAN ports of the NC-SI package, 1 or 2.
     pub ncsi_ports: u8,
+    /// Host ports forwarded to the BMC (`--bmc-hostfwd`), for [`BmcNet::User`].
+    pub hostfwd: Vec<HostForward>,
 }
 
 impl BmcOptions {
@@ -540,6 +551,7 @@ impl BmcOptions {
             || !self.eeproms.is_empty()
             || self.net.is_some()
             || self.ncsi != BmcNcsi::None
+            || !self.hostfwd.is_empty()
     }
 }
 
@@ -994,11 +1006,12 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
             "--bmc-net" => {
                 bmc.net = Some(match value()?.as_str() {
                     "dhcp" => BmcNet::Dhcp,
+                    "user" => BmcNet::User,
                     "loopback" => BmcNet::Loopback,
                     "none" => BmcNet::None,
                     other => {
                         return Err(format!(
-                            "unknown --bmc-net {other} (expected dhcp, loopback or none)"
+                            "unknown --bmc-net {other} (expected dhcp, user, loopback or none)"
                         ));
                     }
                 });
@@ -1026,6 +1039,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<CliAction, String
                     }
                 };
             }
+            "--bmc-hostfwd" => bmc.hostfwd.push(parse_hostfwd(&value()?)?),
             "--bmc-eeprom" => {
                 let raw = value()?;
                 let (loc, path) = raw
@@ -1233,12 +1247,46 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     if options.bmc.flash_cut.is_some() && !matches!(options.board, Board::Ast2500) {
         return Err("option --bmc-flash-cut is only supported on --machine ast2500".into());
     }
+    if !options.bmc.hostfwd.is_empty() {
+        match options.bmc.net {
+            None | Some(BmcNet::User) => {}
+            Some(_) => return Err("--bmc-hostfwd needs --bmc-net user".into()),
+        }
+    }
     if !has_bmc && options.bmc.has_any_flag() {
         return Err(
             "options --bmc-* require --machine ast2500 or --machine mj11 --bmc-flash".into(),
         );
     }
     Ok(())
+}
+
+/// Parses `tcp:[<host-addr>]:<host-port>-:<guest-port>`, the form of QEMU's hostfwd without a
+/// guest address: the guest has the one the DHCP lease gives it.
+fn parse_hostfwd(raw: &str) -> Result<HostForward, String> {
+    let usage = "--bmc-hostfwd takes tcp:[<host-addr>]:<host-port>-:<guest-port>";
+    let rest = raw.strip_prefix("tcp:").ok_or(usage)?;
+    let (host, guest) = rest.split_once('-').ok_or(usage)?;
+    let (addr, port) = host.rsplit_once(':').ok_or(usage)?;
+    let guest_port = guest.strip_prefix(':').ok_or(usage)?;
+    let addr = if addr.is_empty() {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        addr.parse()
+            .map_err(|_| format!("{usage}: bad address {addr:?}"))?
+    };
+    let host_port: u16 = port
+        .parse()
+        .map_err(|_| format!("{usage}: bad host port {port:?}"))?;
+    let guest_port: u16 = guest_port
+        .parse()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(|| format!("{usage}: bad guest port {guest_port:?}"))?;
+    Ok(HostForward {
+        bind: SocketAddr::new(addr, host_port),
+        guest_port,
+    })
 }
 
 #[cfg(test)]
@@ -1570,6 +1618,58 @@ mod tests {
         );
         assert!(
             parse_err(&["--machine", "x220", "--bmc-net", "none", "rom.bin"]).contains("--bmc")
+        );
+    }
+
+    #[test]
+    fn bmc_hostfwd_forms() {
+        let opts = parse_ok(&[
+            "--machine",
+            "ast2500",
+            "--bmc-hostfwd",
+            "tcp::8443-:443",
+            "--bmc-hostfwd",
+            "tcp:0.0.0.0:8080-:80",
+            "bmc.bin",
+        ]);
+        assert_eq!(
+            opts.bmc.net, None,
+            "the user net is chosen when the wire is built"
+        );
+        assert_eq!(opts.bmc.hostfwd.len(), 2);
+        assert_eq!(opts.bmc.hostfwd[0].bind, "127.0.0.1:8443".parse().unwrap());
+        assert_eq!(opts.bmc.hostfwd[0].guest_port, 443);
+        assert_eq!(opts.bmc.hostfwd[1].bind, "0.0.0.0:8080".parse().unwrap());
+        for bad in [
+            "8443-:443",
+            "tcp:8443:443",
+            "tcp::8443-443",
+            "tcp::x-:443",
+            "tcp::1-:0",
+            "tcp:nope:1-:2",
+            "udp::1-:2",
+        ] {
+            assert!(
+                parse_err(&["--machine", "ast2500", "--bmc-hostfwd", bad, "bmc.bin"])
+                    .contains("--bmc-hostfwd"),
+                "{bad}"
+            );
+        }
+        assert!(
+            parse_err(&[
+                "--machine",
+                "ast2500",
+                "--bmc-net",
+                "loopback",
+                "--bmc-hostfwd",
+                "tcp::1-:2",
+                "bmc.bin"
+            ])
+            .contains("--bmc-net user")
+        );
+        assert!(
+            parse_err(&["--machine", "x220", "--bmc-hostfwd", "tcp::1-:2", "rom.bin"])
+                .contains("--bmc")
         );
     }
 }
