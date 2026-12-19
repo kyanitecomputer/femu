@@ -217,6 +217,58 @@ pub struct PassthroughStats {
     pub rx_state_errors: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum VlanMode {
+    #[default]
+    Disabled = 0,
+    VlanOnly = 1,
+    VlanAndNonVlan = 2,
+    AnyVlanAndNonVlan = 3,
+}
+
+impl VlanMode {
+    fn from_wire(mode: u8) -> Option<Self> {
+        match mode {
+            1 => Some(Self::VlanOnly),
+            2 => Some(Self::VlanAndNonVlan),
+            3 => Some(Self::AnyVlanAndNonVlan),
+            _ => None,
+        }
+    }
+}
+
+struct CachedReply {
+    iid: u8,
+    channel: u8,
+    typ: u8,
+    frame: Vec<u8>,
+}
+
+fn expected_channel_payload_len(typ: u8) -> Option<usize> {
+    Some(match typ {
+        cmd::CLEAR_INITIAL_STATE
+        | cmd::ENABLE_CHANNEL
+        | cmd::ENABLE_NETWORK_TX
+        | cmd::DISABLE_NETWORK_TX
+        | cmd::GET_LINK_STATUS
+        | cmd::DISABLE_VLAN
+        | cmd::DISABLE_BROADCAST_FILTER
+        | cmd::DISABLE_MULTICAST_FILTER
+        | cmd::GET_VERSION_ID
+        | cmd::GET_CAPABILITIES
+        | cmd::GET_PARAMETERS
+        | cmd::GET_NCSI_STATISTICS
+        | cmd::GET_PASSTHROUGH_STATISTICS => 0,
+        cmd::DISABLE_CHANNEL
+        | cmd::RESET_CHANNEL
+        | cmd::ENABLE_VLAN
+        | cmd::ENABLE_BROADCAST_FILTER
+        | cmd::ENABLE_MULTICAST_FILTER => 4,
+        cmd::AEN_ENABLE | cmd::SET_LINK | cmd::SET_VLAN_FILTER | cmd::SET_MAC_ADDRESS => 8,
+        _ => return None,
+    })
+}
+
 struct Channel {
     wire: Box<dyn WireBackend>,
     initial: bool,
@@ -227,7 +279,7 @@ struct Channel {
     /// The broadcast filter settings, `None` when the filter is off and all broadcasts pass.
     broadcast: Option<u32>,
     multicast: Option<u32>,
-    vlan_mode: Option<u8>,
+    vlan_mode: VlanMode,
     vlans: Vec<Option<u16>>,
     aen: u32,
     aen_mc_id: u8,
@@ -249,7 +301,7 @@ impl Channel {
             macs: Vec::new(),
             broadcast: None,
             multicast: None,
-            vlan_mode: None,
+            vlan_mode: VlanMode::Disabled,
             vlans: Vec::new(),
             aen: 0,
             aen_mc_id: 0,
@@ -271,10 +323,13 @@ impl Channel {
         self.macs = vec![None; cfg.mac_filters()];
         self.broadcast = None;
         self.multicast = None;
-        self.vlan_mode = None;
+        self.vlan_mode = VlanMode::Disabled;
         self.vlans = vec![None; usize::from(cfg.vlan_filters)];
         self.aen = 0;
         self.aen_mc_id = 0;
+        self.link_settings = 0;
+        self.link_reported = false;
+        self.host_reported = cfg.host_driver;
         self.stats = PassthroughStats::default();
     }
 
@@ -310,16 +365,16 @@ impl Channel {
             }
             let vid = be16(frame, 14) & 0x0fff;
             let ok = match self.vlan_mode {
-                Some(1) | Some(2) => self.vlans.contains(&Some(vid)),
-                Some(3) => true,
-                _ => false,
+                VlanMode::VlanOnly | VlanMode::VlanAndNonVlan => self.vlans.contains(&Some(vid)),
+                VlanMode::AnyVlanAndNonVlan => true,
+                VlanMode::Disabled => false,
             };
             if !ok {
                 return false;
             }
             ethertype = be16(frame, 16);
             l3 += 4;
-        } else if self.vlan_mode == Some(1) {
+        } else if self.vlan_mode == VlanMode::VlanOnly {
             return false;
         }
         let da = &frame[0..6];
@@ -362,7 +417,7 @@ pub struct NcsiNic {
     selected: bool,
     out: VecDeque<Vec<u8>>,
     /// The last command answered, to answer a retry with the same response.
-    last: Option<(u8, u8, u8, Vec<u8>)>,
+    last: Option<CachedReply>,
     stats: NcsiStats,
     host_driver: bool,
 }
@@ -436,15 +491,7 @@ impl NcsiNic {
     }
 
     fn push(&mut self, packet: Vec<u8>) {
-        let mut frame = Vec::with_capacity(ETH_HEADER + packet.len());
-        frame.extend_from_slice(&BROADCAST);
-        frame.extend_from_slice(&BROADCAST);
-        frame.extend_from_slice(&ETH_TYPE_NCSI.to_be_bytes());
-        frame.extend_from_slice(&packet);
-        if frame.len() < MIN_FRAME {
-            frame.resize(MIN_FRAME, 0);
-        }
-        self.out.push_back(frame);
+        self.out.push_back(ethernet(&packet));
     }
 
     fn send_aen(&mut self, index: usize, aen: u8, data: &[u8]) {
@@ -508,23 +555,23 @@ impl NcsiNic {
             self.stats.dropped += 1;
             return;
         }
-        if let Some((iid, chan, typ, reply)) = &self.last
-            && (*iid, *chan, *typ) == (c.iid, c.channel, c.typ)
+        if let Some(last) = &self.last
+            && (last.iid, last.channel, last.typ) == (c.iid, c.channel, c.typ)
         {
-            let reply = reply.clone();
+            let reply = last.frame.clone();
             self.stats.commands += 1;
             self.out.push_back(reply);
             return;
-        }
-        // 6.1.14.4: every command but Deselect Package selects the package.
-        if c.typ != cmd::DESELECT_PACKAGE {
-            self.selected = true;
         }
         let reply = self.dispatch(&c, is_package, usize::from(internal));
         let Some((code, reason, data)) = reply else {
             self.stats.dropped += 1;
             return;
         };
+        // 6.1.14.4: every valid command but Deselect Package selects the package.
+        if c.typ != cmd::DESELECT_PACKAGE {
+            self.selected = true;
+        }
         self.stats.commands += 1;
         if code == CODE_UNSUPPORTED {
             self.stats.unsupported += 1;
@@ -534,8 +581,18 @@ impl NcsiNic {
         payload.extend_from_slice(&reason.to_be_bytes());
         payload.extend_from_slice(&data);
         let packet = packet(c.mc_id, c.iid, c.typ | 0x80, c.channel, &payload);
-        self.last = Some((c.iid, c.channel, c.typ, ethernet(&packet)));
-        self.push(packet);
+        let frame = ethernet(&packet);
+        self.last = if c.typ == cmd::CLEAR_INITIAL_STATE {
+            None
+        } else {
+            Some(CachedReply {
+                iid: c.iid,
+                channel: c.channel,
+                typ: c.typ,
+                frame: frame.clone(),
+            })
+        };
+        self.out.push_back(frame);
         if c.typ == cmd::DESELECT_PACKAGE {
             self.selected = false;
         }
@@ -573,83 +630,55 @@ impl NcsiNic {
         if self.channels[index].initial && c.typ != cmd::CLEAR_INITIAL_STATE {
             return fail(REASON_INIT_REQUIRED);
         }
-        let cfg = self.cfg.clone();
-        let host = self.host_driver;
-        let ch = &mut self.channels[index];
-        let expect = |len| {
-            if c.payload.len() == len {
-                Ok(())
-            } else {
-                Err(())
-            }
-        };
-        let bad_length = || Some((CODE_FAILED, REASON_INVALID_LENGTH, Vec::new()));
+        if let Some(expected_len) = expected_channel_payload_len(c.typ)
+            && c.payload.len() != expected_len
+        {
+            return fail(REASON_INVALID_LENGTH);
+        }
         match c.typ {
             cmd::CLEAR_INITIAL_STATE => {
-                if expect(0).is_err() {
-                    return bad_length();
-                }
-                ch.initial = false;
-                self.last = None;
+                self.channels[index].initial = false;
                 ok(Vec::new())
             }
             cmd::ENABLE_CHANNEL => {
-                if expect(0).is_err() {
-                    return bad_length();
-                }
+                let ch = &mut self.channels[index];
                 ch.enabled = true;
                 ch.link_reported = ch.link_up();
-                ch.host_reported = host;
+                ch.host_reported = self.host_driver;
                 ok(Vec::new())
             }
             cmd::DISABLE_CHANNEL => {
-                if expect(4).is_err() {
-                    return bad_length();
-                }
-                ch.enabled = false;
+                self.channels[index].enabled = false;
                 ok(Vec::new())
             }
             cmd::RESET_CHANNEL => {
-                if expect(4).is_err() {
-                    return bad_length();
-                }
-                ch.enter_initial_state(&cfg);
+                self.channels[index].enter_initial_state(&self.cfg);
                 ok(Vec::new())
             }
             cmd::ENABLE_NETWORK_TX | cmd::DISABLE_NETWORK_TX => {
-                if expect(0).is_err() {
-                    return bad_length();
-                }
-                ch.network_tx = c.typ == cmd::ENABLE_NETWORK_TX;
+                self.channels[index].network_tx = c.typ == cmd::ENABLE_NETWORK_TX;
                 ok(Vec::new())
             }
             cmd::AEN_ENABLE => {
-                if expect(8).is_err() {
-                    return bad_length();
-                }
                 let control = be32(c.payload, 4);
-                if control & !cfg.aen_caps != 0 {
+                if control & !self.cfg.aen_caps != 0 {
                     return fail(REASON_INVALID_PARAMETER);
                 }
+                let ch = &mut self.channels[index];
                 ch.aen = control;
                 ch.aen_mc_id = c.payload[3];
                 ok(Vec::new())
             }
             cmd::SET_LINK => {
-                if expect(8).is_err() {
-                    return bad_length();
-                }
-                if host {
+                if self.host_driver {
                     return fail(REASON_SET_LINK_HOST_CONFLICT);
                 }
-                ch.link_settings = be32(c.payload, 0);
+                self.channels[index].link_settings = be32(c.payload, 0);
                 ok(Vec::new())
             }
             cmd::GET_LINK_STATUS => {
-                if expect(0).is_err() {
-                    return bad_length();
-                }
-                let [status, other] = ch.link_status(&cfg, host);
+                let ch = &mut self.channels[index];
+                let [status, other] = ch.link_status(&self.cfg, self.host_driver);
                 ch.link_reported = ch.link_up();
                 let mut data = status.to_be_bytes().to_vec();
                 data.extend_from_slice(&other.to_be_bytes());
@@ -657,47 +686,39 @@ impl NcsiNic {
                 ok(data)
             }
             cmd::SET_VLAN_FILTER => {
-                if expect(8).is_err() {
-                    return bad_length();
-                }
                 let vid = be16(c.payload, 2) & 0x0fff;
-                let index = usize::from(c.payload[6]);
+                let index_1 = usize::from(c.payload[6]);
                 let enable = c.payload[7] & 1 != 0;
-                if index == 0 || index > ch.vlans.len() {
+                let ch = &mut self.channels[index];
+                if index_1 == 0 || index_1 > ch.vlans.len() {
                     return fail(REASON_INVALID_PARAMETER);
                 }
                 if vid == 0 {
                     return fail(REASON_VLAN_TAG_INVALID);
                 }
-                ch.vlans[index - 1] = enable.then_some(vid);
+                ch.vlans[index_1 - 1] = enable.then_some(vid);
                 ok(Vec::new())
             }
             cmd::ENABLE_VLAN => {
-                if expect(4).is_err() {
-                    return bad_length();
-                }
-                let mode = c.payload[3];
-                if !(1..=3).contains(&mode) {
+                let Some(mode) = VlanMode::from_wire(c.payload[3]) else {
                     return fail(REASON_INVALID_PARAMETER);
-                }
-                ch.vlan_mode = Some(mode);
+                };
+                self.channels[index].vlan_mode = mode;
                 ok(Vec::new())
             }
             cmd::DISABLE_VLAN => {
-                if expect(0).is_err() {
-                    return bad_length();
-                }
-                ch.vlan_mode = None;
+                self.channels[index].vlan_mode = VlanMode::Disabled;
                 ok(Vec::new())
             }
             cmd::SET_MAC_ADDRESS => {
-                if expect(8).is_err() {
-                    return bad_length();
-                }
-                let mac: [u8; 6] = c.payload[0..6].try_into().ok()?;
-                let number = usize::from(c.payload[6]);
-                let kind = c.payload[7] >> 5;
-                let enable = c.payload[7] & 1 != 0;
+                let &[m0, m1, m2, m3, m4, m5, number, flags] = c.payload else {
+                    return fail(REASON_INVALID_LENGTH);
+                };
+                let mac = [m0, m1, m2, m3, m4, m5];
+                let number = usize::from(number);
+                let kind = flags >> 5;
+                let enable = flags & 1 != 0;
+                let ch = &mut self.channels[index];
                 if number == 0 || number > ch.macs.len() || kind > 1 {
                     return fail(REASON_INVALID_PARAMETER);
                 }
@@ -708,7 +729,7 @@ impl NcsiNic {
                 if mac == [0; 6] {
                     return fail(REASON_MAC_ZERO);
                 }
-                let (unicast, multicast) = cfg.filter_kinds(number - 1);
+                let (unicast, multicast) = self.cfg.filter_kinds(number - 1);
                 if (kind == 0 && !unicast) || (kind == 1 && !multicast) || (mac[0] & 1 != kind) {
                     return fail(REASON_INVALID_PARAMETER);
                 }
@@ -716,63 +737,33 @@ impl NcsiNic {
                 ok(Vec::new())
             }
             cmd::ENABLE_BROADCAST_FILTER => {
-                if expect(4).is_err() {
-                    return bad_length();
-                }
                 let mask = be32(c.payload, 0);
-                if mask & !cfg.broadcast_caps != 0 {
+                if mask & !self.cfg.broadcast_caps != 0 {
                     return fail(REASON_INVALID_PARAMETER);
                 }
-                ch.broadcast = Some(mask);
+                self.channels[index].broadcast = Some(mask);
                 ok(Vec::new())
             }
             cmd::DISABLE_BROADCAST_FILTER => {
-                if expect(0).is_err() {
-                    return bad_length();
-                }
-                ch.broadcast = None;
+                self.channels[index].broadcast = None;
                 ok(Vec::new())
             }
             cmd::ENABLE_MULTICAST_FILTER => {
-                if expect(4).is_err() {
-                    return bad_length();
-                }
                 let mask = be32(c.payload, 0);
-                if mask & !cfg.multicast_caps != 0 {
+                if mask & !self.cfg.multicast_caps != 0 {
                     return fail(REASON_INVALID_PARAMETER);
                 }
-                ch.multicast = Some(mask);
+                self.channels[index].multicast = Some(mask);
                 ok(Vec::new())
             }
             cmd::DISABLE_MULTICAST_FILTER => {
-                if expect(0).is_err() {
-                    return bad_length();
-                }
-                ch.multicast = None;
+                self.channels[index].multicast = None;
                 ok(Vec::new())
             }
-            cmd::GET_VERSION_ID => {
-                if expect(0).is_err() {
-                    return bad_length();
-                }
-                ok(self.version_data())
-            }
-            cmd::GET_CAPABILITIES => {
-                if expect(0).is_err() {
-                    return bad_length();
-                }
-                ok(self.capabilities_data())
-            }
-            cmd::GET_PARAMETERS => {
-                if expect(0).is_err() {
-                    return bad_length();
-                }
-                ok(self.parameters_data(index))
-            }
+            cmd::GET_VERSION_ID => ok(self.version_data()),
+            cmd::GET_CAPABILITIES => ok(self.capabilities_data()),
+            cmd::GET_PARAMETERS => ok(self.parameters_data(index)),
             cmd::GET_NCSI_STATISTICS => {
-                if expect(0).is_err() {
-                    return bad_length();
-                }
                 let s = self.stats;
                 let mut data = Vec::new();
                 for v in [
@@ -789,10 +780,7 @@ impl NcsiNic {
                 ok(data)
             }
             cmd::GET_PASSTHROUGH_STATISTICS => {
-                if expect(0).is_err() {
-                    return bad_length();
-                }
-                let s = ch.stats;
+                let s = self.channels[index].stats;
                 let mut data = s.tx_received.to_be_bytes().to_vec();
                 for v in [
                     s.tx_dropped,
@@ -925,7 +913,7 @@ impl NcsiNic {
         data.extend_from_slice(&ch.link_settings.to_be_bytes());
         data.extend_from_slice(&ch.broadcast.unwrap_or(0).to_be_bytes());
         data.extend_from_slice(&config.to_be_bytes());
-        data.extend_from_slice(&[ch.vlan_mode.unwrap_or(0), ch.flow_control, 0, 0]);
+        data.extend_from_slice(&[ch.vlan_mode as u8, ch.flow_control, 0, 0]);
         data.extend_from_slice(&ch.aen.to_be_bytes());
         for m in &ch.macs {
             data.extend_from_slice(&m.unwrap_or([0; 6]));
@@ -940,20 +928,23 @@ impl NcsiNic {
     /// unicast filter holds its source address (8.4.15).
     fn pass_tx(&mut self, frame: &[u8]) {
         let src = &frame[6..12];
-        let cfg = self.cfg.clone();
+        let cfg = &self.cfg;
         let sending = |c: &Channel| c.enabled && c.network_tx;
-        let target = self
+        let (target, matched_mac) = if let Some(idx) = self
             .channels
             .iter()
-            .position(|c| sending(c) && c.has_unicast(&cfg, src))
-            .or_else(|| self.channels.iter().position(sending))
-            .unwrap_or(0);
+            .position(|c| sending(c) && c.has_unicast(cfg, src))
+        {
+            (idx, true)
+        } else {
+            (self.channels.iter().position(sending).unwrap_or(0), false)
+        };
         let ch = &mut self.channels[target];
         ch.stats.tx_received += 1;
         if !sending(ch) {
             ch.stats.tx_state_errors += 1;
             ch.stats.tx_dropped += 1;
-        } else if !ch.has_unicast(&cfg, src) {
+        } else if !matched_mac {
             ch.stats.tx_dropped += 1;
         } else if frame.len() < MIN_FRAME {
             ch.stats.tx_undersized += 1;
@@ -987,14 +978,14 @@ impl WireBackend for NcsiNic {
             self.stats.tx_packets += 1;
             return Some(frame);
         }
-        let cfg = self.cfg.clone();
+        let cfg = &self.cfg;
         for ch in &mut self.channels {
             while let Some(frame) = ch.wire.poll_rx() {
                 ch.stats.rx_received += 1;
                 if !(self.selected && ch.enabled) {
                     ch.stats.rx_state_errors += 1;
                     ch.stats.rx_dropped += 1;
-                } else if ch.accepts(&cfg, &frame) {
+                } else if ch.accepts(cfg, &frame) {
                     return Some(frame);
                 } else {
                     ch.stats.rx_dropped += 1;
