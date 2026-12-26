@@ -357,9 +357,10 @@ fn scu1_action(offset: u64) -> Option<Action> {
 impl Device for Scu1 {
     fn read(&mut self, offset: u64, width: Width) -> u64 {
         let word = match offset & !3 {
+            0x0f4 if self.regs.get(0x0f0) & 1 != 0 => 0,
             0x0f4 => self.noise.next(),
-            // Random numbers are always ready.
-            0x0f0 => self.regs.get(0x0f0) | 1 << 31,
+            // Random numbers are always ready, unless the generator is off.
+            0x0f0 if self.regs.get(0x0f0) & 1 == 0 => self.regs.get(0x0f0) | 1 << 31,
             status @ (0x304 | 0x314 | 0x324) => self.regs.get(status) | PLL_LOCKED,
             offset => self.regs.get(offset),
         };

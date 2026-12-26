@@ -86,7 +86,11 @@ impl Device for Ast2600Scu {
             0x204 | 0x214 | 0x224 | 0x244 | 0x254 | 0x264 => {
                 u64::from(self.regs[off / 4] | (1 << 31))
             }
-            0x524 => {
+            // The valid flag of the second generator, which has a new number
+            // whenever it is enabled.
+            0x530 if self.regs[off / 4] & 1 == 0 => u64::from(self.regs[off / 4] | 1 << 31),
+            0x534 if self.regs[0x530 / 4] & 1 != 0 => 0,
+            0x524 | 0x534 => {
                 self.rng = self.rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 u64::from(self.rng)
             }
@@ -137,6 +141,7 @@ impl Device for Ast2600Scu {
         self.set(0x050, 0x0dff_fffc); // Reset control set 2 default
         self.set(0x064, 0x0000_0001); // System reset log: power-on reset
         self.set(0x074, 0x0000_0001); // SRST# log
+        self.set(0x530, 0x0000_000e); // second random number generator
         self.set(0x080, 0xffff_7f8a); // Clock stop set 1 default (clocks gated)
         self.set(0x090, 0xfff0_fff0); // Clock stop set 2 default
         // HPLL (1200 MHz), APLL (800 MHz), MPLL (400 MHz), DPLL, EPLL
@@ -1609,5 +1614,17 @@ mod tests {
         soc.reset();
         assert_eq!(soc.scu.read(0x064, Width::B4), 0x2_0000);
         assert_eq!(soc.scu.read(0x074, Width::B4), 0x2_0000);
+    }
+
+    #[test]
+    fn second_random_number_generator_is_valid_while_enabled() {
+        let mut scu = Ast2600Scu::new(0, 0);
+        assert_eq!(scu.read(0x530, Width::B4), 0x8000_000e);
+        assert_ne!(scu.read(0x534, Width::B4), scu.read(0x534, Width::B4));
+
+        scu.write(0x000, Width::B4, u64::from(SCU_KEY));
+        scu.write(0x530, Width::B4, 0xf);
+        assert_eq!(scu.read(0x530, Width::B4), 0xf);
+        assert_eq!(scu.read(0x534, Width::B4), 0);
     }
 }
