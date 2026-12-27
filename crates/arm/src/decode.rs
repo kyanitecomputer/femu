@@ -1,6 +1,7 @@
 //! ARM instructions with their operands worked out, and a cache of them.
 
 use crate::arm;
+use crate::cp15::ArmArch;
 
 /// How to run a decoded instruction. The common ones have their operands in
 /// [`Decoded`]; the others take them from the instruction word.
@@ -28,6 +29,8 @@ pub(crate) enum Op {
     LdmStm,
     CoprocOrSvc,
     Unconditional,
+    /// The processor does not have it.
+    Undefined,
 }
 
 /// Data processing: the opcode in the low bits, and these.
@@ -78,7 +81,36 @@ pub(crate) const fn conditions(cond: u32) -> u16 {
     if cond & 1 == 0 { holds } else { !holds }
 }
 
+/// Whether ARMv5TE has the instruction.
+const fn is_armv5(instr: u32) -> bool {
+    if instr >> 28 == 0xf {
+        // BLX and PLD
+        return instr & 0xfe00_0000 == 0xfa00_0000 || instr & 0xfd70_f000 == 0xf550_f000;
+    }
+    match instr >> 25 & 7 {
+        // Multiplications without UMAAL and MLS, and of the synchronisation
+        // primitives only the swaps
+        0 if instr & 0xf0 == 0x90 => matches!(instr >> 20 & 0x1f, 0..=3 | 8..=0xf | 0x10 | 0x14),
+        // SMC
+        0 => instr & 0x0ff0_00f0 != 0x0160_0070,
+        // MOVW and MOVT
+        1 => instr & 0x0fb0_0000 != 0x0300_0000,
+        // Media
+        3 => instr & 1 << 4 == 0,
+        _ => true,
+    }
+}
+
 impl Decoded {
+    /// Decodes for `arch`. What ARMv7-A added is checked when it runs.
+    fn for_arch(instr: u32, arch: ArmArch) -> Self {
+        let mut decoded = Self::new(instr);
+        if arch == ArmArch::Armv5 && !is_armv5(instr) {
+            decoded.op = Op::Undefined;
+        }
+        decoded
+    }
+
     pub fn new(instr: u32) -> Self {
         let cond = instr >> 28;
         let bit = |n: u32| instr >> n & 1 != 0;
@@ -169,7 +201,8 @@ const LEN: usize = 8192;
 const LEN: usize = 1;
 
 /// Decoded instructions by address. An entry holds for the instruction word
-/// it came from, which is compared on every use, so it never goes stale.
+/// it came from, which is compared on every use, so it never goes stale. A
+/// cache belongs to one processor, whose architecture does not change.
 #[derive(Default)]
 pub(crate) struct DecodeCache(Vec<(u32, Decoded)>);
 
@@ -179,10 +212,10 @@ impl DecodeCache {
     }
 
     #[inline]
-    pub fn get(&mut self, pc: u32, instr: u32) -> &Decoded {
+    pub fn get(&mut self, pc: u32, instr: u32, arch: ArmArch) -> &Decoded {
         let entry = &mut self.0[(pc >> 2) as usize % LEN];
         if entry.0 != instr {
-            *entry = (instr, Decoded::new(instr));
+            *entry = (instr, Decoded::for_arch(instr, arch));
         }
         &entry.1
     }
@@ -195,7 +228,46 @@ mod tests {
     #[test]
     fn a_changed_instruction_is_decoded_again() {
         let mut cache = DecodeCache::new();
-        assert_eq!(cache.get(0x100, 0xe3a0_0001).imm, 1); // mov r0, #1
-        assert_eq!(cache.get(0x100, 0xe3a0_0002).imm, 2); // mov r0, #2
+        assert_eq!(cache.get(0x100, 0xe3a0_0001, ArmArch::Armv6).imm, 1); // mov r0, #1
+        assert_eq!(cache.get(0x100, 0xe3a0_0002, ArmArch::Armv6).imm, 2); // mov r0, #2
+    }
+
+    #[test]
+    fn armv5_lacks_what_came_later() {
+        let lacks = [
+            0xe191_0f9f, // ldrex r0, [r1]
+            0xe181_2f90, // strex r2, r0, [r1]
+            0xe6bf_0f31, // rev r0, r1
+            0xe6ef_0071, // uxtb r0, r1
+            0xe30f_0fff, // movw r0, #0xffff
+            0xe041_0392, // umaal r0, r1, r2, r3
+            0xf10c_0080, // cpsid i
+            0xf57f_f05f, // dmb sy
+            0xf57f_f01f, // clrex
+            0xe160_0070, // smc #0
+        ];
+        let has = [
+            0xe101_0092, // swp r0, r2, [r1]
+            0xe000_0291, // mul r0, r1, r2
+            0xe081_0392, // umull r0, r1, r2, r3
+            0xe16f_0f11, // clz r0, r1
+            0xe12f_ff31, // blx r1
+            0xfa00_0000, // blx label
+            0xf5d1_f000, // pld [r1]
+            0xe1c1_00d0, // ldrd r0, r1, [r1]
+            0xe321_f0d3, // msr cpsr_c, #0xd3
+            0xe100_0281, // smlabb r0, r1, r2, r0
+            0xe791_0002, // ldr r0, [r1, r2]
+            0xee07_0f90, // mcr p15, 0, r0, c7, c0, 4
+            0xe120_0070, // bkpt #0
+        ];
+        let undefined = |instr, arch| Decoded::for_arch(instr, arch).op == Op::Undefined;
+        for instr in lacks {
+            assert!(undefined(instr, ArmArch::Armv5), "{instr:#010x}");
+            assert!(!undefined(instr, ArmArch::Armv6), "{instr:#010x}");
+        }
+        for instr in has {
+            assert!(!undefined(instr, ArmArch::Armv5), "{instr:#010x}");
+        }
     }
 }

@@ -1,4 +1,4 @@
-//! ARMv6 32-bit instruction decoder and executor.
+//! Executor of 32-bit ARM instructions.
 
 use femu_bus::Width;
 
@@ -93,6 +93,7 @@ pub(crate) fn run(cpu: &mut Cpu, env: &mut impl Env, instr: u32, d: &Decoded) ->
         Op::LdmStm => exec_ldm_stm(cpu, env, instr)?,
         Op::CoprocOrSvc => exec_coproc_or_svc(cpu, env, instr)?,
         Op::Unconditional => exec_unconditional(cpu, env, instr)?,
+        Op::Undefined => return Err(Stop::Undefined),
     }
     Ok(())
 }
@@ -324,8 +325,8 @@ fn exec_misc_imm(cpu: &mut Cpu, instr: u32) {
     let mask = (instr >> 16) & 0xf;
     let r = (instr >> 22) & 1;
     if r == 0 && mask == 0 {
-        // WFI
-        if instr & 0xff == 3 {
+        // WFI, which ARMv5 only has in CP15
+        if instr & 0xff == 3 && !cpu.cp15.is_v5() {
             cpu.halted = true;
             cpu.context_changed = true;
         }
@@ -349,6 +350,10 @@ fn write_psr(cpu: &mut Cpu, to_spsr: bool, field_mask: u32, val: u32) {
     }
     if field_mask & 8 != 0 {
         mask |= 0xff00_0000;
+    }
+    if cpu.cp15.is_v5() {
+        // No J, GE, E and A.
+        mask &= 0xf800_00ff;
     }
     if to_spsr {
         let old = cpu.spsr();

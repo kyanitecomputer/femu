@@ -1,4 +1,4 @@
-//! ARMv6 (ARM1176JZF-S) instruction interpreter, CP15, v6 MMU, and SoC machine loop.
+//! ARM instruction interpreter for the ARM926EJ-S, ARM1176JZF-S and Cortex-A7, CP15, MMU, and SoC machine loop.
 
 #![forbid(unsafe_code)]
 

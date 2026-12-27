@@ -3,7 +3,7 @@
 use femu_bus::Width;
 
 use crate::Env;
-use crate::cp15::Cp15;
+use crate::cp15::{Cp15, SCTLR_R, SCTLR_S};
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
@@ -256,6 +256,21 @@ pub(crate) fn ap_to_perms(ap: u32, apx: u32, xn: bool) -> u8 {
     base | if xn { 0x10 } else { 0x00 }
 }
 
+/// Permissions of an entry without the bits ARMv6 added. On ARMv5, `SCTLR` S and
+/// R turn "no access" into read-only.
+#[cfg_attr(verus_only, verus_spec())]
+fn legacy_perms(cp15: &Cp15, ap: u32) -> u8 {
+    if cp15.is_v5() && ap == 0 {
+        if cp15.sctlr & SCTLR_R != 0 {
+            return 0x05; // Priv R, User R
+        }
+        if cp15.sctlr & SCTLR_S != 0 {
+            return 0x01; // Priv R, User none
+        }
+    }
+    ap_to_perms(ap, 0, false)
+}
+
 /// Walks the ARMv6 1st/2nd-level short-descriptor tables and returns
 /// `(pfn, perms, domain, is_page, cacheable)`.
 ///
@@ -289,7 +304,7 @@ fn walk(
     let l1_index = (mva >> 20) & 0xfff;
     let l1_addr = l1_base | (l1_index << 2);
     let l1 = env.read_phys(l1_addr, Width::B4);
-    let is_super = (l1 & 0x3) == 0x2 && (l1 & (1 << 18)) != 0;
+    let is_super = !cp15.is_v5() && (l1 & 0x3) == 0x2 && (l1 & (1 << 18)) != 0;
     // On ARMv6 supersections, bits [8:5] carry extended PA bits; domain is 0.
     let domain = if is_super { 0 } else { (l1 >> 5) & 0xf };
     #[cfg(verus_only)]
@@ -315,9 +330,11 @@ fn walk(
                 (l1 & 0xfff0_0000) | (mva & 0x000f_ffff)
             };
             let ap = (l1 >> 10) & 0x3;
-            let apx = if cp15.xp_enabled() { (l1 >> 15) & 1 } else { 0 };
-            let xn = cp15.xp_enabled() && (l1 & (1 << 4) != 0);
-            let perms = ap_to_perms(ap, apx, xn);
+            let perms = if cp15.xp_enabled() {
+                ap_to_perms(ap, (l1 >> 15) & 1, l1 & (1 << 4) != 0)
+            } else {
+                legacy_perms(cp15, ap)
+            };
             Ok((pa & !0xfff, perms, domain, false, true))
         }
         // Coarse page table
@@ -356,7 +373,7 @@ fn walk(
                                 requires sub == shifted & 0x3u32;
                         }
                         let ap = (l2 >> (4 + sub * 2)) & 0x3;
-                        ap_to_perms(ap, 0, false)
+                        legacy_perms(cp15, ap)
                     };
                     Ok((pa & !0xfff, perms, domain, true, true))
                 }
@@ -385,7 +402,7 @@ fn walk(
                                 requires sub == shifted & 0x3u32;
                         }
                         let ap = (aps >> (sub * 2)) & 0x3;
-                        (ap_to_perms(ap, 0, false), uniform)
+                        (legacy_perms(cp15, ap), uniform)
                     };
                     Ok((pa & !0xfff, perms, domain, true, cacheable))
                 }

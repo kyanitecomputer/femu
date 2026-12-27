@@ -1,4 +1,4 @@
-//! ARM1176JZF-S (ARMv6) CPU state, banked registers, exceptions, and stepping.
+//! ARM926EJ-S (ARMv5TE), ARM1176JZF-S (ARMv6) and Cortex-A7 (ARMv7-A) CPU state, banked registers, exceptions, and stepping.
 
 use std::fmt;
 
@@ -156,6 +156,11 @@ impl Cpu {
     /// ARM1176JZF-S reset state: Supervisor mode, IRQ/FIQ masked, ARM state, PC = 0.
     pub fn reset() -> Self {
         Self::with_cp15(Cp15::armv6())
+    }
+
+    /// ARM926EJ-S (ARMv5TE) reset state.
+    pub fn reset_arm926() -> Self {
+        Self::with_cp15(Cp15::arm926())
     }
 
     /// ARM Cortex-A7 (ARMv7-A) reset state with `cbar` GIC peripheral base.
@@ -491,7 +496,8 @@ impl Cpu {
         if matches!(
             exc,
             Exception::DataAbort | Exception::PrefetchAbort | Exception::Irq | Exception::Fiq
-        ) {
+        ) && !self.cp15.is_v5()
+        {
             new_cpsr |= CPSR_A;
         }
         self.write_cpsr(new_cpsr);
@@ -510,14 +516,17 @@ impl Cpu {
     }
 
     pub fn data_abort(&mut self, fault: MmuFault) {
-        self.cp15.dfsr = fault.fsr;
+        // ARMv5 does not say whether it was a write.
+        let known = if self.cp15.is_v5() { 0xff } else { u32::MAX };
+        self.cp15.dfsr = fault.fsr & known;
         self.cp15.dfar = fault.far;
         self.take_exception(Exception::DataAbort);
     }
 
     pub fn prefetch_abort(&mut self, fault: MmuFault) {
         // Domain field [7:4] is SBZ/UNK on ARMv6 IFSR.
-        self.cp15.ifsr = fault.fsr & !0xf0;
+        let known = if self.cp15.is_v5() { 0xff } else { !0xf0 };
+        self.cp15.ifsr = fault.fsr & known;
         self.cp15.ifar = fault.far;
         self.take_exception(Exception::PrefetchAbort);
     }
@@ -789,7 +798,7 @@ impl Cpu {
                     return Err(Trap::FetchedUnmapped(pa));
                 };
                 self.pc_written = false;
-                let ended = arm::run(self, env, instr, decoded.get(pc, instr));
+                let ended = arm::run(self, env, instr, decoded.get(pc, instr, self.cp15.arch));
                 self.previous = instr;
                 env.retired();
                 if ended.is_err() {

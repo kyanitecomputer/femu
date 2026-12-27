@@ -8,7 +8,7 @@ use femu_core::{AccessEvent, Coverage, Pc, Recent, Runnable, StopReason, Trace};
 
 use crate::{Cpu, Env, MemAccess, Soc, Trap};
 
-/// Nanoseconds of machine time per instruction of an ARM11.
+/// Nanoseconds of machine time per instruction of an ARM9 or ARM11.
 pub const NANOSECONDS_PER_INSTRUCTION: u64 = 10;
 /// The same for a Cortex-A7. The AST2600 has two at 1.2 GHz, and software that
 /// expects both of them runs into its timeouts on much less.
@@ -50,6 +50,10 @@ pub struct Machine<S: Soc> {
 impl<S: Soc> Machine<S> {
     pub fn new(soc: S, clock: Clock, trace: Trace) -> Self {
         Self::with_cpu(Cpu::reset(), soc, clock, trace)
+    }
+
+    pub fn new_arm926(soc: S, clock: Clock, trace: Trace) -> Self {
+        Self::with_cpu(Cpu::reset_arm926(), soc, clock, trace)
     }
 
     pub fn new_cortex_a7(soc: S, clock: Clock, trace: Trace, cbar: u32) -> Self {
@@ -113,6 +117,7 @@ impl<S: Soc> Machine<S> {
                 let timer_hz = self.cpu.cp15.timer_hz;
                 self.soc.reset();
                 self.cpu = match arch {
+                    crate::cp15::ArmArch::Armv5 => Cpu::reset_arm926(),
                     crate::cp15::ArmArch::Armv6 => Cpu::reset(),
                     crate::cp15::ArmArch::Armv7A => Cpu::reset_cortex_a7(cbar),
                 };

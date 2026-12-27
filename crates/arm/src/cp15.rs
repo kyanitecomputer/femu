@@ -1,4 +1,4 @@
-//! ARMv6 (ARM1176JZF-S) and ARMv7-A (Cortex-A7) System Control Coprocessor (CP15)
+//! ARMv5TE (ARM926EJ-S), ARMv6 (ARM1176JZF-S) and ARMv7-A (Cortex-A7) System Control Coprocessor (CP15)
 //! plus the ARMv7 Generic Timer.
 
 #[cfg(not(verus_only))]
@@ -9,6 +9,8 @@ use crate::Env;
 /// CPU architecture profile modelled by [`Cp15`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArmArch {
+    /// ARM926EJ-S (ARMv5TE, AST2400).
+    Armv5,
     /// ARM1176JZF-S (ARMv6, AST2500).
     Armv6,
     /// ARM Cortex-A7 (ARMv7-A, AST2600).
@@ -20,6 +22,8 @@ pub const SCTLR_M: u32 = 1 << 0; // MMU enable
 pub const SCTLR_A: u32 = 1 << 1; // Alignment check
 pub const SCTLR_C: u32 = 1 << 2; // Data cache enable
 pub const SCTLR_W: u32 = 1 << 3; // Write buffer
+pub const SCTLR_S: u32 = 1 << 8; // System protection: AP 0 lets the kernel read (ARMv5)
+pub const SCTLR_R: u32 = 1 << 9; // ROM protection: AP 0 lets everyone read (ARMv5)
 pub const SCTLR_Z: u32 = 1 << 11; // Branch prediction
 pub const SCTLR_I: u32 = 1 << 12; // Instruction cache enable
 pub const SCTLR_V: u32 = 1 << 13; // High exception vectors (0xffff_0000)
@@ -32,7 +36,11 @@ const TIMER_CTL_ENABLE: u32 = 1 << 0;
 const TIMER_CTL_IMASK: u32 = 1 << 1;
 const TIMER_CTL_ISTATUS: u32 = 1 << 2;
 
-/// CP15 state for ARM1176JZF-S (ARMv6) or Cortex-A7 (ARMv7-A).
+/// `SCTLR` bits that always read as one on the ARM926EJ-S, and those that can be set.
+const SCTLR_ARMV5_ONES: u32 = 0x0005_0078;
+const SCTLR_ARMV5_WRITABLE: u32 = 0x0000_f387;
+
+/// CP15 state for ARM926EJ-S (ARMv5TE), ARM1176JZF-S (ARMv6) or Cortex-A7 (ARMv7-A).
 #[derive(Clone, Debug)]
 pub struct Cp15 {
     pub arch: ArmArch,
@@ -118,6 +126,18 @@ pub enum Cp15Effect {
 }
 
 impl Cp15 {
+    /// ARM926EJ-S r0p5 (ARMv5TE) reset state.
+    pub fn arm926() -> Self {
+        Self {
+            arch: ArmArch::Armv5,
+            midr: 0x4106_9265,
+            ctr: 0x1d15_2152, // Harvard 16KB I/D, 4-way, 32B line
+            sctlr: SCTLR_ARMV5_ONES,
+            actlr: 0,
+            ..Self::armv6()
+        }
+    }
+
     /// ARM1176JZF-S r0p7 (ARMv6) reset state.
     pub fn armv6() -> Self {
         Self {
@@ -215,6 +235,23 @@ impl Cp15 {
         self.arch == ArmArch::Armv7A
     }
 
+    pub fn is_v5(&self) -> bool {
+        self.arch == ArmArch::Armv5
+    }
+
+    /// Whether ARMv5TE has the register. It lacks what ARMv6 added: the feature
+    /// registers, the coprocessor access control, the second translation table,
+    /// the vector base and the thread IDs.
+    fn armv5_has(crn: u8, opc1: u8, crm: u8, opc2: u8) -> bool {
+        matches!(
+            (crn, opc1, crm, opc2),
+            (0, 0, 0, 0..=2)
+                | (1 | 2 | 3 | 6, 0, 0, 0)
+                | (5 | 13, 0, 0, 0 | 1)
+                | (7..=10 | 15, _, _, _)
+        )
+    }
+
     pub fn mmu_enabled(&self) -> bool {
         self.sctlr & SCTLR_M != 0
     }
@@ -290,6 +327,10 @@ impl Cp15 {
     }
 
     pub fn read(&self, env: &mut impl Env, crn: u8, opc1: u8, crm: u8, opc2: u8) -> u32 {
+        if self.is_v5() && !Self::armv5_has(crn, opc1, crm, opc2) {
+            env.cp15_unmodelled(crn, opc1, crm, opc2, false, 0);
+            return 0;
+        }
         match (crn, opc1, crm, opc2) {
             // ID registers (c0)
             (0, 0, 0, 0) => self.midr,
@@ -457,6 +498,16 @@ impl Cp15 {
         opc2: u8,
         val: u32,
     ) -> Cp15Effect {
+        if self.is_v5() {
+            if !Self::armv5_has(crn, opc1, crm, opc2) {
+                env.cp15_unmodelled(crn, opc1, crm, opc2, true, val);
+                return Cp15Effect::None;
+            }
+            if (crn, opc1, crm, opc2) == (1, 0, 0, 0) {
+                self.sctlr = val & SCTLR_ARMV5_WRITABLE | SCTLR_ARMV5_ONES;
+                return Cp15Effect::FlushTlb;
+            }
+        }
         match (crn, opc1, crm, opc2) {
             (0, 2, 0, 0) if self.is_v7() => {
                 self.csselr = val & 0xf;
