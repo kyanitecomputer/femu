@@ -21,7 +21,7 @@ The image is the machine's flash part (or BIOS region), mapped below 4 GiB.
 options:
   -h, --help               show this help message and exit
   -V, --version            show version and exit
-  --machine <x60|x61|x220|t430|t480|t480-ec|leopard|k11|fw16|mj11|ast2500|ast2600|ast2700|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne|b450-5950x|ms7b90-summit|ms7b90-pinnacle|ms7b90-raven|ms7b90-picasso|ms7b90-matisse|ms7b90-renoir|ms7b90-vermeer|ms7b90-cezanne|ms7b90-5950x>
+  --machine <x60|x61|x220|t430|t480|t480-ec|leopard|k11|fw16|mj11|ast2400|ast2500|ast2600|ast2700|s8030-rome|s8030-milan|md25-cg0|s8040|s4056-genoa|s4056-turin|turin2d24tm3|b450-summit|b450-pinnacle|b450-raven|b450-picasso|b450-matisse|b450-renoir|b450-vermeer|b450-cezanne|b450-5950x|ms7b90-summit|ms7b90-pinnacle|ms7b90-raven|ms7b90-picasso|ms7b90-matisse|ms7b90-renoir|ms7b90-vermeer|ms7b90-cezanne|ms7b90-5950x>
                            machine to emulate (default x60)
   --cores <n>              CPU core count on AMD boards (1..=8, 1..=16 on md25-cg0, 1 or an
                            even count up to 16 on *-5950x) and leopard (1..=6); default 1
@@ -35,7 +35,7 @@ options:
   --slot <auto|a|b>        PSP A/B recovery slot selection on mj11/md25-cg0/s8040/s4056
   --boot-slot <a|b>        alias for --slot <a|b>
   --save-flash <file>      save the (possibly modified) SPI flash image after the run
-                           (also --machine ast2500: a program or erase still running is cut short)
+                           (also --machine ast2400, ast2500: a program or erase still running is cut short)
   --event-log <file>       write decoded firmware events (SMU/PSP/MPIO/SPI/IPMI/POST/PXE)
                            to a file (works even with --no-trace)
   --max-instructions <n>   stop after n instructions (default 100000000)
@@ -56,8 +56,8 @@ options:
                            repeatable, in order (both sides take \\r \\n \\t
                            \\\\ \\xNN, e.g. '\\nlogin:=root\\r');
                            --expect-serial then counts only later output
-                           (--machine ast2500, ast2600, ast2700, leopard, x60, x61,
-                           mj11, s8030-*, b450-*, ms7b90-*)
+                           (--machine ast2400, ast2500, ast2600, ast2700, leopard,
+                           x60, x61, mj11, s8030-*, b450-*, ms7b90-*)
   --x60-preamble <n>       DDR2 preamble delay in quarter steps (1..=51, default 8)
   --x60-ahci               attach disk to ICH7-M SATA port 0 instead of IDE
   --x60-tpm                attach an Atmel TPM 1.2 TIS on X60 (default absent)
@@ -110,8 +110,8 @@ options:
   --bmc-load <file>        restore AST2500 BMC state snapshot before running
   --bmc-eeprom <bus>:<hex>=<file>  attach a 24Cxx EEPROM on AST2500 I2C <bus> at 7-bit <hex>
   --bmc-net <dhcp|user|loopback|none>
-                           what the BMC's management port (the MAC with the RTL8211E) is
-                           cabled to: an in-process DHCP server (default), the same with a
+                           what the BMC's management port (the MAC with the RTL8211E, on
+                           ast2400 the NC-SI sideband of the host NIC) is cabled to: an in-process DHCP server (default), the same with a
                            TCP/IP stack that forwards host ports (user, implied by
                            --bmc-hostfwd), a loopback wire, or an unplugged cable
   --bmc-hostfwd tcp:[<host-addr>]:<host-port>-:<guest-port>
@@ -168,6 +168,7 @@ pub enum Board {
     K11,
     Fw16,
     Mj11,
+    Ast2400,
     Ast2500,
     Ast2600,
     Ast2700,
@@ -246,7 +247,7 @@ impl BoardCaps {
 
 impl Board {
     /// Every machine `--machine` accepts, in the order of the help text.
-    const ALL: [Self; 38] = [
+    const ALL: [Self; 39] = [
         Self::X60,
         Self::X61,
         Self::X220,
@@ -257,6 +258,7 @@ impl Board {
         Self::K11,
         Self::Fw16,
         Self::Mj11,
+        Self::Ast2400,
         Self::Ast2500,
         Self::Ast2600,
         Self::Ast2700,
@@ -402,6 +404,11 @@ impl Board {
             },
             Self::T480Ec => BoardCaps {
                 name: "t480-ec",
+                ..BoardCaps::NONE
+            },
+            Self::Ast2400 => BoardCaps {
+                name: "ast2400",
+                serial_input: true,
                 ..BoardCaps::NONE
             },
             Self::Ast2500 => BoardCaps {
@@ -1401,10 +1408,13 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     }
     let has_bmc = matches!(
         options.board,
-        Board::Ast2500 | Board::Ast2600 | Board::Ast2700
+        Board::Ast2400 | Board::Ast2500 | Board::Ast2600 | Board::Ast2700
     ) || options.bmc.flash.is_some();
-    if options.bmc.flash_cut.is_some() && !matches!(options.board, Board::Ast2500) {
-        return Err("option --bmc-flash-cut is only supported on --machine ast2500".into());
+    if options.bmc.flash_cut.is_some() && !matches!(options.board, Board::Ast2400 | Board::Ast2500)
+    {
+        return Err(
+            "option --bmc-flash-cut is only supported on --machine ast2400 and ast2500".into(),
+        );
     }
     if matches!(options.board, Board::Ast2700) && options.bmc.has_flag_besides_net() {
         return Err(
@@ -1414,12 +1424,18 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     }
     if !has_bmc && options.bmc.has_any_flag() {
         return Err(
-            "options --bmc-* require --machine ast2500, ast2600 or ast2700, or --machine mj11 --bmc-flash"
+            "options --bmc-* require --machine ast2400, ast2500, ast2600 or ast2700, or --machine mj11 --bmc-flash"
                 .into(),
         );
     }
-    if matches!(options.board, Board::Ast2600) && options.bmc.ncsi != BmcNcsi::None {
-        return Err("option --bmc-ncsi is not supported on ast2600".into());
+    if options.bmc.ncsi != BmcNcsi::None {
+        match options.board {
+            Board::Ast2400 => {
+                return Err("on ast2400, --bmc-net cables the NC-SI port, not --bmc-ncsi".into());
+            }
+            Board::Ast2600 => return Err("option --bmc-ncsi is not supported on ast2600".into()),
+            _ => {}
+        }
     }
     if !matches!(options.board, Board::Ast2600) {
         for (bus, _, _) in &options.bmc.eeproms {
@@ -1783,7 +1799,7 @@ mod tests {
         assert_eq!(opts.bmc.net.unwrap_or_default(), BmcNet::Dhcp);
         let opts = parse_ok(&["--machine", "ast2500", "--bmc-net", "loopback", "bmc.bin"]);
         assert_eq!(opts.bmc.net, Some(BmcNet::Loopback));
-        for machine in ["ast2600", "ast2700"] {
+        for machine in ["ast2400", "ast2600", "ast2700"] {
             let opts = parse_ok(&["--machine", machine, "--bmc-net", "none", "bmc.bin"]);
             assert_eq!(opts.bmc.net, Some(BmcNet::None));
             assert!(

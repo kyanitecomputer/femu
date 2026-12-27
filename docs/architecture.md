@@ -66,14 +66,15 @@ the DIMMs' SPD images.
 - `crates/mec1653`: the T480 EC machine, peripherals and board signals.
 - `crates/x86`: the processor. `iced-x86` decodes; this crate implements the
   semantics and reaches the outside only through the `Env` trait.
-- `crates/arm`: ARMv6 (`ARM1176JZF-S`) and ARMv7-A (Cortex-A7) instruction
-  interpreter, CP15, MMU, and SoC machine loop. `CortexM` runs the same Thumb-2
+- `crates/arm`: ARMv5TE (`ARM926EJ-S`), ARMv6 (`ARM1176JZF-S`) and ARMv7-A
+  (Cortex-A7) instruction interpreter, CP15, MMU, and SoC machine loop. `CortexM` runs the same Thumb-2
   instructions as a Cortex-M4F.
 - `crates/aarch64`: the Cortex-A35 at EL0 to EL3 with its MMU, timers, SIMD
   and cryptographic instructions. AArch32 state and stage 2 translation stop
   the run.
 - `crates/riscv`: RV32IMC with the machine mode of the lowRISC Ibex.
-- `crates/aspeed`: the ASPEED BMC SoCs. The AST2500 and AST2600 implement
+- `crates/aspeed`: the ASPEED BMC SoCs. The AST2500, with the AST2400 as a
+  variant of it, and the AST2600 implement
   `femu_arm::Soc`. The [AST2700](#the-ast2700) has a machine loop of its own.
 - `crates/web`: the MJ11 as a WebAssembly module, its host alone or with its
   BMC. The page calls `run` from a worker and moves consoles, pixels, keys and

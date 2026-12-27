@@ -1,4 +1,4 @@
-//! ASPEED AST2500 BMC SoC model implementing [`femu_arm::Soc`].
+//! ASPEED AST2500 and AST2400 BMC SoC model implementing [`femu_arm::Soc`].
 
 #![forbid(unsafe_code)]
 
@@ -44,13 +44,38 @@ use crate::vic::{
 /// 512 MiB AST2500 SDRAM base and size.
 pub const SDRAM_BASE: u32 = 0x8000_0000;
 pub const SDRAM_SIZE: usize = 512 * 1024 * 1024;
-/// 36 KiB internal SRAM base and size.
+/// Internal SRAM base.
 pub const SRAM_BASE: u32 = 0x1e72_0000;
-pub const SRAM_SIZE: usize = 36 * 1024;
 /// FMC CE0 flash window base.
 pub const FMC_CE0_BASE: u32 = 0x2000_0000;
 /// SPI1 CE0 (host flash) window base.
 pub const SPI1_CE0_BASE: u32 = 0x3000_0000;
+
+/// The two chips that [`Ast2500`] models. They have the same blocks at the same
+/// addresses, apart from the SDRAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chip {
+    /// AST2400 and AST1250, with an ARM926EJ-S.
+    Ast2400,
+    /// AST2500, with an ARM1176JZF-S.
+    Ast2500,
+}
+
+impl Chip {
+    const fn sdram_base(self) -> u32 {
+        match self {
+            Self::Ast2400 => 0x4000_0000,
+            Self::Ast2500 => SDRAM_BASE,
+        }
+    }
+
+    const fn sram_size(self) -> usize {
+        match self {
+            Self::Ast2400 => 32 * 1024,
+            Self::Ast2500 => 36 * 1024,
+        }
+    }
+}
 
 /// Passive 4 KiB MMIO latch for unmodelled AST2500 blocks.
 #[derive(Device, Default)]
@@ -78,6 +103,7 @@ pub(crate) struct SdhciStub {
 }
 
 pub struct Ast2500 {
+    chip: Chip,
     pub fmc: Fmc,
     fmc_ctrl: FmcCtrl,
     fmc_win: FmcFlashWindow,
@@ -116,6 +142,9 @@ pub struct Ast2500 {
 /// Board-specific hardware straps and flash/PHY configuration for [`Ast2500`].
 #[derive(Clone, Copy, Debug)]
 pub struct Ast2500Config {
+    pub chip: Chip,
+    /// Bytes of SDRAM.
+    pub sdram_size: usize,
     /// Initial `SCU70` hardware strap value.
     pub hwstrap: u32,
     /// JEDEC ID of the BMC SPI flash attached to FMC CE0.
@@ -130,6 +159,8 @@ impl Ast2500Config {
     /// Gigabyte MJ11-EC1: MT25QL512ABB on FMC, W25Q128JV on SPI1, RTL8211E@0 on MAC2.
     pub const fn mj11() -> Self {
         Self {
+            chip: Chip::Ast2500,
+            sdram_size: SDRAM_SIZE,
             hwstrap: scu::HWSTRAP_AST2500_DEFAULT,
             fmc_jedec_id: [0x20, 0xba, 0x20],
             spi1_jedec_id: [0xef, 0x40, 0x18],
@@ -140,10 +171,25 @@ impl Ast2500Config {
     /// Tyan S8030GM2NE: 64 MiB N25Q512A on FMC, 32 MiB W25Q256JV on SPI1, RTL8211E@0 on MAC2.
     pub const fn s8030() -> Self {
         Self {
+            chip: Chip::Ast2500,
+            sdram_size: SDRAM_SIZE,
             hwstrap: scu::HWSTRAP_AST2500_DEFAULT,
             fmc_jedec_id: [0x20, 0xba, 0x20],
             spi1_jedec_id: [0xef, 0x40, 0x19],
             mac2_phy_addr: Some(0),
+        }
+    }
+
+    /// OCP Leopard: an AST1250 with 128 MiB, MX25L25635F on FMC, and MAC1 on the NC-SI sideband
+    /// of the host's NIC.
+    pub const fn leopard() -> Self {
+        Self {
+            chip: Chip::Ast2400,
+            sdram_size: 128 * 1024 * 1024,
+            hwstrap: scu::HWSTRAP_AST2400_LEOPARD,
+            fmc_jedec_id: [0xc2, 0x20, 0x19],
+            spi1_jedec_id: [0xef, 0x40, 0x18],
+            mac2_phy_addr: None,
         }
     }
 }
@@ -182,7 +228,7 @@ impl Ast2500 {
         if let Some(phy_addr) = config.mac2_phy_addr {
             mac2 = mac2.with_phy(Rtl8211e::new(phy_addr));
         }
-        let wdt = Wdt::new(clock.clone());
+        let wdt = Wdt::new(config.chip, clock.clone());
         let i2c = AspeedI2c::new(vic.line(12));
         let fans = FanController::new(clock.clone());
         let fmc = Fmc::ast2500_fmc(bmc_flash, config.fmc_jedec_id, clock);
@@ -214,6 +260,7 @@ impl Ast2500 {
 
         let gpio = Gpio::with_irq(vic.line(IRQ_GPIO));
         Self {
+            chip: config.chip,
             fmc,
             fmc_ctrl,
             fmc_win,
@@ -223,9 +270,9 @@ impl Ast2500 {
             ahbc: Ahbc::default(),
             vic,
             irq_raw: None,
-            sdmc: Sdmc::default(),
-            scu: Scu::with_hwstrap(config.hwstrap),
-            sram: Ram::new(SRAM_SIZE),
+            sdmc: Sdmc::new(config.chip, config.sdram_size),
+            scu: Scu::new(config.chip, config.hwstrap),
+            sram: Ram::new(config.chip.sram_size()),
             gpio,
             timers,
             wdt,
@@ -235,7 +282,7 @@ impl Ast2500 {
             uart3,
             uart4,
             uart5,
-            sdram: Ram::new(SDRAM_SIZE),
+            sdram: Ram::new(config.sdram_size),
             i2c,
             sdhci_scratch: SdhciStub::default(),
             mac1,
@@ -290,6 +337,20 @@ impl Ast2500 {
         )
     }
 
+    /// Where `addr` is in the SDRAM, if it is.
+    #[inline]
+    fn sdram_offset(&self, addr: u32) -> Option<u32> {
+        let offset = addr.checked_sub(self.chip.sdram_base())?;
+        ((offset as usize) < self.sdram.len()).then_some(offset)
+    }
+
+    /// Where `addr` is in the internal SRAM, if it is.
+    #[inline]
+    fn sram_offset(&self, addr: u32) -> Option<u32> {
+        let offset = addr.checked_sub(SRAM_BASE)?;
+        ((offset as usize) < self.sram.len()).then_some(offset)
+    }
+
     /// Applies the SCU04 reset and SCU0C clock-stop bits of the two MACs.
     fn sync_macs(&mut self) {
         let edges = std::mem::take(&mut self.scu.mac_reset_edges);
@@ -340,9 +401,9 @@ impl Soc for Ast2500 {
     }
 
     fn memory(&mut self, addr: u32, _access: MemAccess) -> Option<Hit<'_>> {
-        // 512 MiB SDRAM at 0x8000_0000..0xa000_0000 (quiet)
-        if addr >= SDRAM_BASE && (addr - SDRAM_BASE) < SDRAM_SIZE as u32 {
-            return Some(Hit::new(&mut self.sdram, u64::from(addr - SDRAM_BASE), "sdram").quiet());
+        // SDRAM (quiet)
+        if let Some(offset) = self.sdram_offset(addr) {
+            return Some(Hit::new(&mut self.sdram, u64::from(offset), "sdram").quiet());
         }
         // Boot flash alias at 0x0000_0000..0x0400_0000 (quiet for normal fetches/reads)
         if (addr as usize) < self.fmc.len() {
@@ -363,9 +424,9 @@ impl Soc for Ast2500 {
                 "spi1_ce0",
             ));
         }
-        // Internal SRAM at 0x1e72_0000..0x1e72_9000 (quiet)
-        if (SRAM_BASE..SRAM_BASE + SRAM_SIZE as u32).contains(&addr) {
-            return Some(Hit::new(&mut self.sram, u64::from(addr - SRAM_BASE), "sram").quiet());
+        // Internal SRAM at 0x1e72_0000 (quiet)
+        if let Some(offset) = self.sram_offset(addr) {
+            return Some(Hit::new(&mut self.sram, u64::from(offset), "sram").quiet());
         }
 
         // MMIO peripheral blocks, any of which may move an interrupt line
@@ -492,8 +553,8 @@ impl Soc for Ast2500 {
     }
 
     fn peek(&mut self, addr: u32, buf: &mut [u8]) -> usize {
-        if addr >= SDRAM_BASE && (addr - SDRAM_BASE) < SDRAM_SIZE as u32 {
-            let off = (addr - SDRAM_BASE) as usize;
+        if let Some(offset) = self.sdram_offset(addr) {
+            let off = offset as usize;
             let slice = self.sdram.bytes().unwrap();
             let n = buf.len().min(slice.len() - off);
             buf[..n].copy_from_slice(&slice[off..off + n]);
@@ -505,8 +566,8 @@ impl Soc for Ast2500 {
         if (FMC_CE0_BASE..FMC_CE0_BASE + 0x0400_0000).contains(&addr) {
             return self.fmc.peek(addr - FMC_CE0_BASE, buf);
         }
-        if (SRAM_BASE..SRAM_BASE + SRAM_SIZE as u32).contains(&addr) {
-            let off = (addr - SRAM_BASE) as usize;
+        if let Some(offset) = self.sram_offset(addr) {
+            let off = offset as usize;
             let slice = self.sram.bytes().unwrap();
             let n = buf.len().min(slice.len() - off);
             buf[..n].copy_from_slice(&slice[off..off + n]);
@@ -517,7 +578,7 @@ impl Soc for Ast2500 {
 
     #[inline]
     fn ram_window(&mut self) -> Option<(u32, &mut [u8])> {
-        Some((SDRAM_BASE, self.sdram.as_mut_slice()))
+        Some((self.chip.sdram_base(), self.sdram.as_mut_slice()))
     }
 
     fn tick(&mut self) {
@@ -530,17 +591,18 @@ impl Soc for Ast2500 {
             }
             self.sdmc.finish_ecc_init();
         }
+        let sdram_base = self.chip.sdram_base();
         self.irq_raw = None;
         self.sync_kcs_irqs();
         self.timers.tick();
         self.wdt.tick();
         self.fans.tick();
-        self.i2c.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
-        self.fmc.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
-        self.spi1.service_dma(SDRAM_BASE, self.sdram.as_mut_slice());
+        self.i2c.service_dma(sdram_base, self.sdram.as_mut_slice());
+        self.fmc.service_dma(sdram_base, self.sdram.as_mut_slice());
+        self.spi1.service_dma(sdram_base, self.sdram.as_mut_slice());
         self.sync_macs();
         let mut mem = DmaMem::new(
-            SDRAM_BASE,
+            sdram_base,
             self.sdram.as_mut_slice(),
             SRAM_BASE,
             self.sram.as_mut_slice(),
@@ -602,7 +664,12 @@ impl Soc for Ast2500 {
         }
         self.scu.reset();
         if let Some(c) = cause {
-            self.scu.regs[0x3c / 4] = flags | 1 << (2 + c.channel);
+            let flag = match self.chip {
+                // One flag for both watchdogs.
+                Chip::Ast2400 => 1 << 1,
+                Chip::Ast2500 => 1 << (2 + c.channel),
+            };
+            self.scu.regs[0x3c / 4] = flags | flag;
         }
         if keep_sdram {
             self.scu.regs[0x40 / 4] = handshake;

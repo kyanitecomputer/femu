@@ -6,7 +6,7 @@ use femu_bus::block::{Read, Write};
 use femu_bus::{Clock, Device, Line, Width};
 
 /// AST2500 APB PCLK = 24 MHz (or 1 MHz when external 1 MHz clock selected).
-const PCLK_HZ: u64 = 24_000_000;
+pub(crate) const PCLK_HZ: u64 = 24_000_000;
 const EXTCLK_HZ: u64 = 1_000_000;
 
 pub(crate) struct Channel {

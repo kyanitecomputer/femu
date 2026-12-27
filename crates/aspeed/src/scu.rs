@@ -1,7 +1,10 @@
-//! ASPEED AST2500 System Control Unit (`0x1e6e_2000`), SDRAM Memory Controller (`0x1e6e_0000`),
+//! ASPEED AST2500 and AST2400 System Control Unit (`0x1e6e_2000`), SDRAM Memory Controller (`0x1e6e_0000`),
 //! Watchdogs (`0x1e78_5000`), and AHB Controller (`0x1e60_0000`).
 
 use femu_bus::{Device, Width};
+
+use crate::Chip;
+use crate::timer::PCLK_HZ;
 
 /// SCU unlock magic key (`SCU00`).
 const SCU_KEY: u32 = 0x1688_a8a8;
@@ -14,6 +17,7 @@ const SCU74_RNG_DISABLE: u32 = 1 << 0;
 
 /// ASPEED AST2500 System Control Unit (`0x1e6e_2000`, 0x200 bytes).
 pub struct Scu {
+    chip: Chip,
     pub(crate) unlocked: bool,
     pub(crate) regs: [u32; 0x80],
     pub(crate) rng: u32,
@@ -27,10 +31,18 @@ pub struct Scu {
 /// Super I/O enabled at 0x2e, 24 MHz CLKIN, SPI boot (MJ11-EC1, Tyan S8030).
 pub const HWSTRAP_AST2500_DEFAULT: u32 = 0xf100_d28a;
 
+/// Strap value of the OCP Leopard: SPI boot, 24 MHz CLKIN, 360 MHz H-PLL with half of it for
+/// the AHB, 128 MiB DDR3, both MACs RMII/NC-SI.
+pub const HWSTRAP_AST2400_LEOPARD: u32 = 0x0a00_1502;
+
+/// `SCU40` bit 6: the DRAM is initialised.
+const SCU40_DRAM_READY: u32 = 1 << 6;
+
 impl Scu {
-    /// Creates an AST2500 SCU seeded with the given board hardware straps (`SCU70`).
-    pub fn with_hwstrap(hwstrap: u32) -> Self {
+    /// Creates the SCU of `chip`, seeded with the given board hardware straps (`SCU70`).
+    pub fn new(chip: Chip, hwstrap: u32) -> Self {
         let mut s = Self {
+            chip,
             unlocked: false,
             regs: [0; 0x80],
             rng: 0x1357_9bdf,
@@ -39,11 +51,6 @@ impl Scu {
         };
         s.reset();
         s
-    }
-
-    /// Creates an AST2500 SCU seeded with live MJ11-EC1 straps and silicon revision.
-    pub fn mj11() -> Self {
-        Self::with_hwstrap(HWSTRAP_AST2500_DEFAULT)
     }
 
     fn set_raw(&mut self, offset: usize, val: u32) {
@@ -125,21 +132,34 @@ impl Device for Scu {
         self.unlocked = false;
         self.mac_reset_edges = 0;
         self.regs.fill(0);
+        self.set_raw(0x3c, 0x0000_0001); // power-on reset flag
+        self.set_raw(0x70, self.initial_hwstrap);
+        self.set_raw(0x74, 0x0000_000e); // RNG enabled, mode 7
+        if self.chip == Chip::Ast2400 {
+            self.set_raw(0x04, 0xffcf_fedc); // sys_reset
+            self.set_raw(0x08, 0xf3f4_0000); // clk_sel
+            self.set_raw(0x0c, 0x19fc_3e8b); // clk_stop
+            self.set_raw(0x20, 0x0003_0291); // m_pll
+            self.set_raw(0x24, 0x0000_0291); // h_pll (from the strap)
+            // The training of the DRAM is not modelled: it is found done.
+            self.set_raw(0x40, SCU40_DRAM_READY);
+            self.set_raw(0x7c, 0x0201_0303); // AST2400 A1 and AST1250 A1
+            return;
+        }
         // Seed with live MJ11-EC1 AST2500 A2 hardware values.
         self.set_raw(0x04, 0xf70e_a098); // sys_reset
         self.set_raw(0x08, 0x03f2_9000); // clk_sel
         self.set_raw(0x0c, 0xf1c4_7e80); // clk_stop
         self.set_raw(0x18, 0x003d_0000); // m_pll
         self.set_raw(0x24, 0x9300_0400); // h_pll (792 MHz)
-        self.set_raw(0x3c, 0x0000_0001); // power-on reset flag
-        self.set_raw(0x70, self.initial_hwstrap);
-        self.set_raw(0x74, 0x0000_000e); // RNG enabled, mode 7
         self.set_raw(0x7c, 0x0403_0303); // AST2500 A2 silicon rev
     }
 }
 
 /// ASPEED AST2500 SDRAM Memory Controller + DDR PHY (`0x1e6e_0000`, 0x400 bytes).
 pub struct Sdmc {
+    chip: Chip,
+    dram_size: usize,
     pub(crate) unlocked: bool,
     pub(crate) regs: [u32; 0x100],
     /// Bytes of DRAM an ECC initialisation (MCR70 bit 9) was started for. The
@@ -147,9 +167,12 @@ pub struct Sdmc {
     pending_ecc_init: Option<usize>,
 }
 
-impl Default for Sdmc {
-    fn default() -> Self {
+impl Sdmc {
+    /// Creates the controller of `chip` with `dram_size` bytes of DRAM.
+    pub fn new(chip: Chip, dram_size: usize) -> Self {
         let mut s = Self {
+            chip,
+            dram_size,
             unlocked: false,
             regs: [0; 0x100],
             pending_ecc_init: None,
@@ -157,9 +180,7 @@ impl Default for Sdmc {
         s.reset();
         s
     }
-}
 
-impl Sdmc {
     /// Takes the ECC initialisation that was started: the DRAM from its base
     /// up to the returned size is written with the initial value (MCR7C), as
     /// the engine does to give every word valid ECC.
@@ -237,6 +258,11 @@ impl Device for Sdmc {
         self.unlocked = false;
         self.regs.fill(0);
         self.pending_ecc_init = None;
+        if self.chip == Chip::Ast2400 {
+            // MCR04 bits 1:0: 64 MiB, 128 MiB, 256 MiB or 512 MiB.
+            self.regs[1] = (self.dram_size >> 26).max(1).ilog2();
+            return;
+        }
         // 512 MiB DDR4 (bits[1:0] = 3), init done (bit 6).
         self.regs[1] = 0x0000_0043;
         // DDR4 PHY eye-training window results (>= 0x150 per 16-bit lane).
@@ -246,8 +272,10 @@ impl Device for Sdmc {
     }
 }
 
-/// ASPEED AST2500 Watchdog Timers WDT1..3 (`0x1e78_5000`, 0x80 bytes).
+/// ASPEED AST2500 Watchdog Timers WDT1..3 (`0x1e78_5000`, 0x80 bytes). The AST2400 has two,
+/// without a reset mask.
 pub struct Wdt {
+    chip: Chip,
     pub(crate) clock: femu_bus::Clock,
     pub(crate) regs: [u32; 0x20],
     pub(crate) last_ns: [u64; 3],
@@ -273,6 +301,9 @@ const WDT_REG_RESTART: u64 = 0x08;
 const WDT_REG_CTRL: u64 = 0x0c;
 const WDT_REG_TIMEOUT_STATUS: u64 = 0x10;
 const WDT_REG_TIMEOUT_CLEAR: u64 = 0x14;
+const WDT_REG_RESET_MASK: u64 = 0x1c;
+/// AST2400: count at 1 MHz instead of the APB clock.
+const WDT_CTRL_1MHZ: u32 = 1 << 4;
 const WDT_RESTART_KEY: u32 = 0x4755;
 const WDT_STATUS_TIMEOUT: u32 = 0x0001;
 const WDT_STATUS_COUNT_MASK: u32 = 0xff00;
@@ -281,8 +312,9 @@ const WDT_CLR_COUNT_MASK: u32 = 0x00fe;
 const WDT_CLR_COUNT_KEY: u32 = 0x0076; // 0x3b in bits [7:1]
 
 impl Wdt {
-    pub fn new(clock: femu_bus::Clock) -> Self {
+    pub fn new(chip: Chip, clock: femu_bus::Clock) -> Self {
         let mut wdt = Self {
+            chip,
             clock,
             regs: [0; 0x20],
             last_ns: [0; 3],
@@ -295,8 +327,10 @@ impl Wdt {
 
     fn reset_registers(&mut self) {
         self.regs.fill(0);
-        for ch in 0..3 {
-            self.regs[ch * 8 + 7] = WDT_RESET_MASK_INIT;
+        if self.chip == Chip::Ast2500 {
+            for ch in 0..3 {
+                self.regs[ch * 8 + 7] = WDT_RESET_MASK_INIT;
+            }
         }
     }
 
@@ -312,7 +346,10 @@ impl Wdt {
             .min()
     }
 
-    fn freq_hz(&self, _ch: usize) -> u64 {
+    fn freq_hz(&self, ch: usize) -> u64 {
+        if self.chip == Chip::Ast2400 && self.regs[ch * 8 + 3] & WDT_CTRL_1MHZ == 0 {
+            return PCLK_HZ;
+        }
         // AST2500 WDT is always clocked at 1 MHz (WDT0C bit 4 is reserved on AST2500;
         // Linux aspeed_wdt does not set bit 4 on AST2500).
         1_000_000
@@ -347,7 +384,11 @@ impl Wdt {
                 self.regs[base + 3] &= !0x03;
                 if ctrl & (1 << 1) != 0 {
                     let reset_mode = (ctrl >> 5) & 0x3;
-                    let mask = self.regs[base + 7]; // +0x1c reset mask
+                    // +0x1c reset mask
+                    let mask = match self.chip {
+                        Chip::Ast2400 => WDT_RESET_MASK_INIT,
+                        Chip::Ast2500 => self.regs[base + 7],
+                    };
                     // Full-chip (1), ARM-only (2), or SOC reset (0) with ARM bit 0 set resets CPU.
                     if reset_mode != 0 || (mask & 1) != 0 {
                         self.reset_requested = true;
@@ -408,6 +449,7 @@ impl Device for Wdt {
                         self.last_ns[ch] = self.clock.now();
                     }
                 }
+                WDT_REG_RESET_MASK if self.chip == Chip::Ast2400 => {}
                 _ => self.regs[idx] = v,
             }
         }
@@ -507,7 +549,7 @@ mod tests {
     #[test]
     fn wdt_soc_reset_uses_default_reset_mask() {
         let clock = femu_bus::Clock::new();
-        let mut wdt = Wdt::new(clock.clone());
+        let mut wdt = Wdt::new(Chip::Ast2500, clock.clone());
         wdt.write(0x04, Width::B4, 1000);
         wdt.write(0x08, Width::B4, 0x4755);
         wdt.write(0x0c, Width::B4, 1 << 0 | 1 << 1 | 1 << 4);
@@ -533,7 +575,7 @@ mod tests {
     #[test]
     fn wdt_timeout_status_counts_survives_the_reset_and_clears() {
         let clock = femu_bus::Clock::new();
-        let mut wdt = Wdt::new(clock.clone());
+        let mut wdt = Wdt::new(Chip::Ast2500, clock.clone());
         for want in 1..=2u32 {
             time_out(&mut wdt, &clock, 0, 0);
             assert_eq!(wdt.read(0x10, Width::B4), u64::from(want << 8 | 1));
@@ -553,7 +595,7 @@ mod tests {
     #[test]
     fn wdt_cause_says_whether_the_sdram_controller_resets() {
         let clock = femu_bus::Clock::new();
-        let mut wdt = Wdt::new(clock.clone());
+        let mut wdt = Wdt::new(Chip::Ast2500, clock.clone());
         time_out(&mut wdt, &clock, 0x20, 0);
         assert_eq!(
             wdt.take_cause(),
@@ -575,7 +617,7 @@ mod tests {
 
     #[test]
     fn sdmc_ecc_initialisation_waits_for_the_machine() {
-        let mut sdmc = Sdmc::default();
+        let mut sdmc = Sdmc::new(Chip::Ast2500, crate::SDRAM_SIZE);
         sdmc.write(0x00, Width::B4, u64::from(SDMC_KEY));
         sdmc.write(0x54, Width::B4, 0x1a70_0000);
         sdmc.write(0x70, Width::B4, 0x221);

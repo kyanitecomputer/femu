@@ -1,18 +1,19 @@
-//! AST2500 BMC of the Gigabyte MJ11, running its flash on its own.
+//! AST2500 BMC of the Gigabyte MJ11 and AST2400 BMC of the OCP Leopard, running their flash on
+//! their own.
 
 use std::error::Error;
 
-use femu_aspeed::Ast2500;
 use femu_aspeed::fmc::Fmc;
+use femu_aspeed::{Ast2500, Ast2500Config};
 use femu_bus::Clock;
 use femu_pc::Trace;
 
 use femu::mj11_sensors::Sensors;
 
-use crate::cli::Options;
+use crate::cli::{Board, Options};
 use crate::runner;
 
-/// Cables MAC2 and fits the `--bmc-eeprom` parts.
+/// Cables the network and fits the `--bmc-eeprom` parts.
 pub fn attach_devices(
     soc: &mut Ast2500,
     options: &Options,
@@ -28,7 +29,14 @@ pub fn attach_devices(
 
 pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dyn Error>> {
     let clock = Clock::new();
-    let mut soc = Ast2500::mj11(
+    let leopard = options.board == Board::Ast2400;
+    let config = if leopard {
+        Ast2500Config::leopard()
+    } else {
+        Ast2500Config::mj11()
+    };
+    let mut soc = Ast2500::new(
+        config,
         flash,
         None,
         clock.clone(),
@@ -36,19 +44,25 @@ pub fn run(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<(), Box<dy
         None,
         None,
     );
-    let mut sensors = Sensors::attach(&mut soc, clock.clone());
+    let mut sensors = (!leopard).then(|| Sensors::attach(&mut soc, clock.clone()));
     // After the board's parts, which an option may replace.
     attach_devices(&mut soc, options, clock.clone())?;
     if let Some((n, fraction)) = options.bmc.flash_cut {
         soc.fmc.plan_power_cut(n, fraction);
     }
     let fmc = soc.fmc.clone();
-    let mut machine = femu_arm::Machine::new(soc, clock, trace);
+    let mut machine = if leopard {
+        femu_arm::Machine::new_arm926(soc, clock, trace)
+    } else {
+        femu_arm::Machine::new(soc, clock, trace)
+    };
     if let Some(path) = &options.bmc.load {
         femu_aspeed::snapshot::load(&mut machine, path)?;
     }
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
-        sensors.tick(&mut m.soc);
+        if let Some(sensors) = &mut sensors {
+            sensors.tick(&mut m.soc);
+        }
         options.console.type_on(&mut m.soc.uart5);
         fmc.cut_happened()
     })?;
