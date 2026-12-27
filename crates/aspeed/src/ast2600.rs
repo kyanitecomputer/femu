@@ -1002,6 +1002,8 @@ pub struct Ast2600 {
     pub mac1: Ftgmac100,
     pub mac2: Ftgmac100,
     pub mac3: Ftgmac100,
+    /// Which of them has the PHY.
+    phy_mac: usize,
     pub mdio: Ast2600Mdio,
     pub adc0: Adc,
     pub adc1: Adc,
@@ -1102,6 +1104,7 @@ impl Ast2600 {
             mac1,
             mac2,
             mac3,
+            phy_mac: config.phy.mac,
             mdio: Ast2600Mdio::new(config.phy.mdio, phy),
             adc0: Adc::ast2600(),
             adc1: Adc::ast2600(),
@@ -1112,6 +1115,16 @@ impl Ast2600 {
             misc_scratch: ScratchBlock::default(),
             sbc_scratch: Latch::default(),
             gic,
+        }
+    }
+
+    /// The MAC of the dedicated management port, the one with the PHY.
+    pub fn management_mac(&mut self) -> &mut Ftgmac100 {
+        match self.phy_mac {
+            0 => &mut self.mac0,
+            1 => &mut self.mac1,
+            2 => &mut self.mac2,
+            _ => &mut self.mac3,
         }
     }
 

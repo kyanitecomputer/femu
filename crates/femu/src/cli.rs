@@ -110,10 +110,10 @@ options:
   --bmc-load <file>        restore AST2500 BMC state snapshot before running
   --bmc-eeprom <bus>:<hex>=<file>  attach a 24Cxx EEPROM on AST2500 I2C <bus> at 7-bit <hex>
   --bmc-net <dhcp|user|loopback|none>
-                           what AST2500 MAC2 (RTL8211E) is cabled to: an in-process DHCP
-                           server (default), the same with a TCP/IP stack that forwards host
-                           ports (user, implied by --bmc-hostfwd), a loopback wire, or an
-                           unplugged cable
+                           what the BMC's management port (the MAC with the RTL8211E) is
+                           cabled to: an in-process DHCP server (default), the same with a
+                           TCP/IP stack that forwards host ports (user, implied by
+                           --bmc-hostfwd), a loopback wire, or an unplugged cable
   --bmc-hostfwd tcp:[<host-addr>]:<host-port>-:<guest-port>
                            forward connections to a host port to a TCP port of the BMC
                            (10.0.2.15); the host address defaults to 127.0.0.1; repeatable
@@ -530,7 +530,7 @@ pub enum CliAction {
     Run(Box<Options>),
 }
 
-/// What the AST2500 BMC's MAC2 is cabled to (`--bmc-net`).
+/// What the BMC's management port is cabled to (`--bmc-net`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum BmcNet {
     /// In-process ARP + DHCP server answering with a fixed lease.
@@ -555,7 +555,7 @@ pub enum BmcNcsi {
     Dhcp,
 }
 
-/// AST2500 BMC configuration for `--machine ast2500` or `--machine mj11 --bmc-flash`.
+/// BMC configuration for the ASPEED machines or `--machine mj11 --bmc-flash`.
 #[derive(Debug, Default)]
 pub struct BmcOptions {
     /// Optional BMC SPI flash image for host+BMC co-simulation (MJ11 AST2500).
@@ -575,7 +575,7 @@ pub struct BmcOptions {
     pub flash_cut: Option<(u32, f64)>,
     /// Optional 24Cxx EEPROMs attached to AST2500 I2C buses `(bus, addr, path)`.
     pub eeproms: Vec<(femu_aspeed::i2c::I2cBusId, femu_aspeed::i2c::Addr7, PathBuf)>,
-    /// What MAC2 is cabled to; `None` when neither `--bmc-net` nor `--bmc-hostfwd` was given.
+    /// What the management port is cabled to; `None` when neither `--bmc-net` nor `--bmc-hostfwd` was given.
     pub net: Option<BmcNet>,
     /// What MAC1 is cabled to.
     pub ncsi: BmcNcsi,
@@ -583,6 +583,10 @@ pub struct BmcOptions {
 
 impl BmcOptions {
     pub fn has_any_flag(&self) -> bool {
+        self.net.is_some() || self.has_flag_besides_net()
+    }
+
+    pub fn has_flag_besides_net(&self) -> bool {
         self.flash.is_some()
             || self.console.is_some()
             || self.headstart > 0
@@ -591,7 +595,6 @@ impl BmcOptions {
             || self.load.is_some()
             || self.flash_cut.is_some()
             || !self.eeproms.is_empty()
-            || self.net.is_some()
             || self.ncsi != BmcNcsi::None
     }
 }
@@ -1396,15 +1399,27 @@ fn validate(options: &Options, nic_link_explicit: bool) -> Result<(), String> {
     if options.bmc.flash.is_some() && !matches!(options.board, Board::Mj11) {
         return Err("option --bmc-flash is only supported on --machine mj11".into());
     }
-    let has_bmc =
-        matches!(options.board, Board::Ast2500 | Board::Ast2600) || options.bmc.flash.is_some();
+    let has_bmc = matches!(
+        options.board,
+        Board::Ast2500 | Board::Ast2600 | Board::Ast2700
+    ) || options.bmc.flash.is_some();
     if options.bmc.flash_cut.is_some() && !matches!(options.board, Board::Ast2500) {
         return Err("option --bmc-flash-cut is only supported on --machine ast2500".into());
     }
+    if matches!(options.board, Board::Ast2700) && options.bmc.has_flag_besides_net() {
+        return Err(
+            "of the options --bmc-*, --machine ast2700 takes only --bmc-net and --bmc-hostfwd"
+                .into(),
+        );
+    }
     if !has_bmc && options.bmc.has_any_flag() {
         return Err(
-            "options --bmc-* require --machine ast2500 or --machine mj11 --bmc-flash".into(),
+            "options --bmc-* require --machine ast2500, ast2600 or ast2700, or --machine mj11 --bmc-flash"
+                .into(),
         );
+    }
+    if matches!(options.board, Board::Ast2600) && options.bmc.ncsi != BmcNcsi::None {
+        return Err("option --bmc-ncsi is not supported on ast2600".into());
     }
     if !matches!(options.board, Board::Ast2600) {
         for (bus, _, _) in &options.bmc.eeproms {
@@ -1768,6 +1783,14 @@ mod tests {
         assert_eq!(opts.bmc.net.unwrap_or_default(), BmcNet::Dhcp);
         let opts = parse_ok(&["--machine", "ast2500", "--bmc-net", "loopback", "bmc.bin"]);
         assert_eq!(opts.bmc.net, Some(BmcNet::Loopback));
+        for machine in ["ast2600", "ast2700"] {
+            let opts = parse_ok(&["--machine", machine, "--bmc-net", "none", "bmc.bin"]);
+            assert_eq!(opts.bmc.net, Some(BmcNet::None));
+            assert!(
+                parse_err(&["--machine", machine, "--bmc-ncsi", "dhcp", "bmc.bin"])
+                    .contains(machine)
+            );
+        }
         assert!(
             parse_err(&["--machine", "ast2500", "--bmc-net", "tap", "bmc.bin"]).contains("tap")
         );

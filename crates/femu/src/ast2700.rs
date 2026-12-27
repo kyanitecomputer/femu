@@ -56,7 +56,7 @@ pub fn run(options: &Options, mut flash: Vec<u8>, trace: Trace) -> Result<(), Bo
     // What the image does not cover stays erased.
     flash.resize(config.flash_size, 0xff);
     let clock = Clock::new();
-    let soc = Ast2700::new(
+    let mut soc = Ast2700::new(
         config,
         flash,
         clock.clone(),
@@ -66,6 +66,8 @@ pub fn run(options: &Options, mut flash: Vec<u8>, trace: Trace) -> Result<(), Bo
             tsp: Box::new(Prefixed::new("tsp")),
         },
     );
+    // The only MAC of the card with a PHY.
+    soc.mac[0].attach_wire(crate::bmc_wire(options, clock.clone())?);
     let mut machine = Machine::new(soc, clock, trace)?;
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
         options.console.type_on(m.soc().console());

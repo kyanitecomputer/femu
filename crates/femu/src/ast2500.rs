@@ -120,6 +120,8 @@ pub fn run_ast2600(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<()
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         soc.i2c.attach_eeprom(*bus, *addr, data);
     }
+    let wire = crate::bmc_wire(options, clock.clone())?;
+    soc.management_mac().attach_wire(wire);
     let fmc = soc.fmc.clone();
     let mut machine = femu_arm::Machine::new_cortex_a7(soc, clock, trace, GIC_BASE);
     machine.soc.attach_cpu_timers(&mut machine.cpu);

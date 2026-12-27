@@ -54,11 +54,12 @@ use femu_pci::Bdf;
 use femu_smbus::Eeprom;
 use setup::SpdEntry;
 
-/// The cable on the AST2500 BMC's MAC2 for `--bmc-net`.
+/// The cable on the BMC's management port for `--bmc-net`, an in-process DHCP server by default.
 ///
 /// The DHCP wire answers ARP and DHCP like the host-side `--pxe` server, without a boot file.
-fn bmc_wire(net: &cli::BmcNet, clock: Clock) -> Result<Box<dyn WireBackend>, String> {
-    Ok(match net {
+fn bmc_wire(options: &Options, clock: Clock) -> Result<Box<dyn WireBackend>, String> {
+    let default = cli::BmcNet::default();
+    Ok(match options.bmc.net.as_ref().unwrap_or(&default) {
         cli::BmcNet::Dhcp => Box::new(PxeWire::new(PxeConfig::new("", Vec::new()))),
         cli::BmcNet::User(forwards) => {
             let cfg = PxeConfig::new("", Vec::new());
@@ -101,9 +102,7 @@ fn attach_bmc_net(
     options: &Options,
     clock: Clock,
 ) -> Result<(), Box<dyn Error>> {
-    let default = cli::BmcNet::default();
-    let net = options.bmc.net.as_ref().unwrap_or(&default);
-    soc.mac2.attach_wire(bmc_wire(net, clock)?);
+    soc.mac2.attach_wire(bmc_wire(options, clock)?);
     if options.bmc.ncsi == cli::BmcNcsi::Dhcp {
         soc.mac1.attach_wire(Box::new(bmc_ncsi_nic()));
     }
