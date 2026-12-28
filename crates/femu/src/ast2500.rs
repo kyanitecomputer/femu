@@ -110,8 +110,11 @@ pub fn run_ast2600(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<()
     use femu::s4056::S4056Board;
     use femu_aspeed::ast2600::{Ast2600, Ast2600Config, GIC_BASE};
     let clock = Clock::new();
-    let is_s4056 = flash.len() > 64 * 1024 * 1024;
-    let cfg = if is_s4056 {
+    let is_kommando = matches!(options.board, crate::cli::Board::Kommando);
+    let is_s4056 = !is_kommando && flash.len() > 64 * 1024 * 1024;
+    let cfg = if is_kommando {
+        Ast2600Config::kommando()
+    } else if is_s4056 {
         Ast2600Config::s4056()
     } else {
         Ast2600Config::s8040()
@@ -125,10 +128,15 @@ pub fn run_ast2600(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<()
         None,
         None,
     );
-    let mut sensors: Box<dyn BoardSurroundings<Ast2600>> = if is_s4056 {
-        Box::new(S4056Board::attach(&mut soc, clock.clone()))
+    let mut sensors: Option<Box<dyn BoardSurroundings<Ast2600>>> = if is_kommando {
+        None
+    } else if is_s4056 {
+        Some(Box::new(S4056Board::attach(&mut soc, clock.clone())))
     } else {
-        Box::new(Ast2600Sensors::attach_s8040(&mut soc, clock.clone()))
+        Some(Box::new(Ast2600Sensors::attach_s8040(
+            &mut soc,
+            clock.clone(),
+        )))
     };
     for (bus, addr, path) in &options.bmc.eeproms {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -143,7 +151,9 @@ pub fn run_ast2600(options: &Options, flash: Vec<u8>, trace: Trace) -> Result<()
         femu_aspeed::snapshot::load_ast2600(&mut machine, path)?;
     }
     let outcome = runner::execute(&mut machine, options, options.max_instructions, |m| {
-        sensors.tick(&mut m.soc);
+        if let Some(sensors) = &mut sensors {
+            sensors.tick(&mut m.soc);
+        }
         options.console.type_on(&mut m.soc.uart5);
         false
     })?;
